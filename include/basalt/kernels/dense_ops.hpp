@@ -103,5 +103,9 @@ struct CandidateDraw {
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream);
+/// candidate_path with int8 codebooks: pred/succ [vocab][rank] int8 and one float scale per row (value = q * scale).
+void candidate_path_q8(const float* lp_rows, int stride, int top, const float* h, const int8_t* pred, const float* pred_scale,
+                       const int8_t* succ, const float* succ_scale, int rank, const int32_t* anchor, int n, int32_t* ids,
+                       float* conf, const CandidateDraw& draw, void* stream);
 
 }  // namespace basalt::kernels

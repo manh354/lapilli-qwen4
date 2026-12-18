@@ -1,4 +1,5 @@
 #include "basalt/core/load_progress.hpp"
+#include "basalt/core/loader.hpp"
 #include "basalt/model/rope_flags.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"

@@ -1,4 +1,6 @@
 #include "common.hpp"
+#include <cstdio>
+#include <cstdlib>
 #include "basalt/core/spin_wait.hpp"
 
 namespace basalt::core {
@@ -25,12 +27,14 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         err = "mtp: draft arguments out of range";
         return false;
     }
+    if (std::getenv("MTP_TRACE") != nullptr && window_R_ != nullptr) { cudaStreamSynchronize(cs_); float r4[4] = {0,0,0,0}; cudaMemcpy(r4, window_R_, 16, cudaMemcpyDeviceToHost); std::fprintf(stderr, "MTP_TRACE rows T=%d a=%d r= %g %g %g %g\n", T, a, r4[0], r4[1], r4[2], r4[3]); }
     note_cells(p, p + T + max_t_ + 1);
     if (n_xcap_ > 0) {   // the window's committed picks (rows 0..a) may hold names the subset lacks
         for (int t = 0; t <= a; ++t) ctx_note(tokens[t]);
         ctx_flush(cs_);
     }
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
+    if (std::getenv("BASALT_MTP_DBG") != nullptr) std::fprintf(stderr, "DBG draft_rows T=%d a=%d max_t=%d max_drafts=%d max_steps=%d p=%lld\n", T, a, (int) max_t_, (int) max_drafts_, max_steps, (long long) p);
     if (!tier2_.empty()) {   // every row for a while after a token only the added rows hold
         for (int t = 0; t < T; ++t)
             if (tokens[t] >= 0 && tokens[t] < (int32_t) tier2_.size() && tier2_[(size_t) tokens[t]]) tier2_recent_ = 32;
@@ -38,8 +42,9 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         if (tier2_recent_ > 0) --tier2_recent_;
     }
     // the chain in one graph (falls back to the graphs below for good if it cannot be built)
-    const bool cond = !cond_off_ && max_steps > 1 && capture_cond(T, max_steps);
-    if (!cond) {
+    const bool nograph = std::getenv("MTP_NOGRAPH") != nullptr;   // V100 diag: run the round/steps straight on the stream
+    const bool cond = !nograph && !cond_off_ && max_steps > 1 && capture_cond(T, max_steps);
+    if (!cond && !nograph) {
         if (!capture_round(T, err)) return false;
         for (int j = 1; j < max_steps; ++j)
             if (!capture_step(j, err)) return false;
@@ -83,11 +88,15 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
     int n = 0;
     if (max_steps > 0) {
         decode_gaps().mark(6);
-        const cudaGraphExec_t first = cond ? cond_exec_[tier_][T] : round_exec_[tier_][T];
         decode_events().record(DecodeEvents::kDraftPre, cs_);
-        if (cudaGraphLaunch(first, cs_) != cudaSuccess) {
-            err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
-            return false;
+        if (nograph) {
+            if (!record_round(T, false, err)) { if (std::getenv("MTP_TRACE") != nullptr) std::fprintf(stderr, "MTP_TRACE record_round FAILED: %s\n", err.c_str()); return false; }
+        } else {
+            const cudaGraphExec_t first = cond ? cond_exec_[tier_][T] : round_exec_[tier_][T];
+            if (cudaGraphLaunch(first, cs_) != cudaSuccess) {
+                err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
+                return false;
+            }
         }
         decode_events().record(DecodeEvents::kDraftPost, cs_);
         (void) cudaStreamQuery(cs_);
@@ -105,6 +114,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
             }
         };
         wait_step(0);
+        if (std::getenv("MTP_TRACE") != nullptr) std::fprintf(stderr, "MTP_TRACE T=%d cond=%d max_steps=%d out0=%d p0=%g max_t=%d max_drafts=%d\n", T, (int) cond, max_steps, (int) ((volatile int32_t*) h_out_)[0], (double) ((volatile float*) h_prob_)[0], (int) max_t_, (int) max_drafts_);
+        if (std::getenv("MTP_TRACE") != nullptr && head_logits_ != nullptr) { cudaStreamSynchronize(cs_); float hl[4] = {0,0,0,0}; cudaMemcpy(hl, head_logits_, 16, cudaMemcpyDeviceToHost); std::fprintf(stderr, "MTP_TRACE logits %d: %g %g %g %g\n", T, hl[0], hl[1], hl[2], hl[3]); }
+        if (std::getenv("MTP_TRACE") != nullptr && sample_ != nullptr) { float sm[4] = {0,0,0,0}; cudaMemcpy(sm, sample_, 16, cudaMemcpyDeviceToHost); std::fprintf(stderr, "MTP_TRACE sample %d: %g %g %g %g\n", T, sm[0], sm[1], sm[2], sm[3]); }
+        if (std::getenv("MTP_TRACE") != nullptr && R_ != nullptr) { float r4[4] = {0,0,0,0}; cudaMemcpy(r4, R_, 16, cudaMemcpyDeviceToHost); std::fprintf(stderr, "MTP_TRACE R1 %d: %g %g %g %g\n", T, r4[0], r4[1], r4[2], r4[3]); }
         // every draft arrived: the graph's kernels are done, only its skipped steps' conditional nodes remain
         bool arrived = cond && ((volatile int32_t*) h_out_)[0] >= 0;
         drafts[0] = ((volatile int32_t*) h_out_)[0];
@@ -116,7 +129,10 @@ bool MtpDrafter::draft_rows(int T, const int32_t* tokens, int64_t p, int a, int3
         const float host_th = host_th_ >= 0.0f ? host_th_ : cum_th;
         chain_steps_ = max_steps;
         for (int j = 1; j < max_steps && draft_keep(pr, j - 1, host_th); ++j) {
-            if (!cond) {   // the conditional graph runs step j on the device by the same comparison
+            if (nograph) {
+                if (!record_step(j, true, err)) { if (std::getenv("MTP_TRACE") != nullptr) std::fprintf(stderr, "MTP_TRACE record_step FAILED j=%d: %s\n", j, err.c_str()); return false; }
+                (void) cudaStreamQuery(cs_);
+            } else if (!cond) {   // the conditional graph runs step j on the device by the same comparison
                 if (cudaGraphLaunch(step_exec_[tier_][j], cs_) != cudaSuccess) {
                     err = std::string("mtp draft step: ") + cudaGetErrorString(cudaGetLastError());
                     return false;

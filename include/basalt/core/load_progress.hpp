@@ -41,6 +41,11 @@ public:
         emit(0);
     }
     /// Announces the bytes the whole start places (before the first phase).
+    static void planning() { basalt::log::info("basalt load", "planning"); }
+    static void stages(const std::vector<std::string>& targets) { (void) targets; }
+    static void into(const std::string& target) { (void) target; }
+    static void placed(uint64_t bytes, int share = -1) { (void) bytes; (void) share; }
+    static void shares(const std::vector<std::pair<std::string, uint64_t>>& parts) { (void) parts; }
     static void announce_total(uint64_t bytes) {
         std::lock_guard<std::mutex> lk(total_mu());
         announced() = true;

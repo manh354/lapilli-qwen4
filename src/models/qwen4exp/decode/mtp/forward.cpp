@@ -312,6 +312,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             hc_fused_read(h, cs);
             pscope_off();
         } else {
+            if (std::getenv("MTP_TRACE") != nullptr) { basalt::kernels::Hc8View vv; const bool fb = basalt::kernels::hc8_view(bf16("hyper_connection_mixer.input_mix_weight_down.weight"), vv); std::fprintf(stderr, "MTP_TRACE draftmix T=%d hcf=%d hc8view=%d ptr=%p\n", T, (int) dec_draft_hcf(), (int) fb, (const void*) bf16("hyper_connection_mixer.input_mix_weight_down.weight")); }
             for (int t = 0; t < T; ++t)
                 gr_read(R_ + (size_t) t * HC * N, f32("hyper_connection_mixer.hc_norm.weight"),
                         bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
@@ -342,6 +343,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         const bool sub = dvocab_ != nullptr;
         // the argmax drafts over the base rows only on tier 0
         const int64_t nv = sub ? (tier_ == 0 ? n_tier1_ : n_dvocab_) : n_vocab_;
+        if (std::getenv("MTP_TRACE") != nullptr) std::fprintf(stderr, "MTP_TRACE head T=%d type=%d planes=%d rows_mapped=%d sub=%d nv=%lld\n", T, head_->type(), (int) head_->planes(), (int) rows_mapped_, (int) sub, (long long) nv);
         // The head, its argmax and the argmax's probability in one launch (the probability's sum in
         // another order: last bits)
         if (T == 1 && sub && proxy_ != nullptr && nv == n_tier1_ && diag_ == nullptr &&
@@ -350,7 +352,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                                                    proxy_scratch_, cs)
              : head_->type() == GGML_Q8_0
                  ? basalt::kernels::q80_proxy_top1(proxy_, head_->weights(), xq_, (int) nv, n_tier1_, dvocab_, out_ids_,
-                                                   probs_, proxy_scratch_, cs, true)
+                                                   probs_, proxy_scratch_, cs, true, (int) N)
                  : basalt::kernels::q6k_proxy_top1(proxy_, rows_mapped_ ? head_->weights() : (const void*) dhead_, xq_,
                                                    (int) nv, n_tier1_, dvocab_, out_ids_, probs_, proxy_scratch_, cs,
                                                    rows_mapped_)))

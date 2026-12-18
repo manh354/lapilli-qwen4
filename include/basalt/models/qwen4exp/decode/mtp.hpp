@@ -35,6 +35,7 @@ namespace basalt::core {
 
 class NativeHead;
 struct ConversationKv;
+class LoadPlan;
 
 /// The longest draft chain (the drafter's `max_t`): a verify window holds at most kVerifyMaxT rows, a chain may run on
 /// past it so a window launched ahead has drafts.
@@ -62,8 +63,8 @@ public:
 
     /// Loads the draft layer's files and allocates its K/V and buffers for up to `max_t` rows.
     /// Call before the VRAM expert tier is sized.
-    bool load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
-              int64_t window = 32768);
+    bool load(const MtpFiles& files, const ModelGeometry& g, SessionState& ss, int max_t, LoadPlan& plan,
+              std::string& err, int64_t window = 32768);
     /// The bytes `load` places on the device (the dense weights and the experts; the K/V and buffers are working
     /// memory), from the section sizes and the dense index.
     static bool plan_bytes(const MtpFiles& files, const ModelGeometry& g, uint64_t& out, std::string& err);

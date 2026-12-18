@@ -1132,8 +1132,25 @@ struct IQ4XSTraits {
         return d * sumi;
     }
 };
-// The four 32-element formats: `load` keeps the block pointer (their decode is a few integer ops) and `apply` is
-// the unchanged small_q8_dot. Their per-column cost is small; the win above is for the K and IQ formats.
+// Q8_0: load the two weight words and block scale once per (row, block) and reuse across all NCOLS columns
+// (exact same arithmetic and order as small_q8_dot / native_small_q80_kernel).
+struct Q80Traits {
+    using Block = Q80Block;
+    static constexpr int DIV = 32, T = 4, KBY = 1, BPI = 2 * WARPS * WARP / 8;
+    __device__ static int kqs(int tid) { return 2 * (tid % 4); }
+    struct W { int v0, v1; float d0; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        return W{load_int_b2(w->qs, iqs), load_int_b2(w->qs, iqs + 1), __half2float(w->d)};
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        const int* u = reinterpret_cast<const int*>(x->qs) + iqs;
+        int sumi = 0;
+        sumi = DP4A(r.v0, u[0], sumi);
+        sumi = DP4A(r.v1, u[1], sumi);
+        return r.d0 * __low2float(x->ds) * float(sumi);
+    }
+};
+// The remaining 32-element formats: `load` keeps the block pointer and `apply` is the unchanged small_q8_dot.
 template<typename Weight, int Qi>
 struct SmallTraits {
     using Block = Weight;
@@ -1235,17 +1252,18 @@ __device__ __forceinline__ void q6_k_staged_rows(const Q6KBlock* __restrict__ w,
                             __low2float(xb[2].ds));
     }
     __syncthreads();
+    constexpr int RPW = (NB == 8 ? 1 : kStagedRowsPerWarp);
     const int step = n_blocks * kStagedWarps;
-    for (int row0 = block * kStagedWarps + warp; row0 < n_out; row0 += kStagedRowsPerWarp * step) {
-        Q6Words wv[kStagedRowsPerWarp][NB];
+    for (int row0 = block * kStagedWarps + warp; row0 < n_out; row0 += RPW * step) {
+        Q6Words wv[RPW][NB];
 #pragma unroll
-        for (int r = 0; r < kStagedRowsPerWarp; ++r) {
+        for (int r = 0; r < RPW; ++r) {
             const Q6KBlock* wr = w + std::size_t(min(row0 + r * step, n_out - 1)) * NB;
 #pragma unroll
             for (int kbx = 0; kbx < NB; ++kbx) wv[r][kbx] = q6_words(wr + kbx, lane);
         }
 #pragma unroll
-        for (int r = 0; r < kStagedRowsPerWarp; ++r) {
+        for (int r = 0; r < RPW; ++r) {
             const int row = row0 + r * step;
             if (row >= n_out) break;
             float acc[NCOLS][4];
@@ -1299,18 +1317,195 @@ int device_sms() {
     return known[dev] > 0 ? known[dev] : 0;
 }
 
-// Rows shorter than kStagedMaxBlocks blocks, at least kStagedRowsPerSm per SM. Each warp takes kStagedRowsPerWarp rows:
-// the staging is shared by enough rows, and the blocks still end often enough for the kernels of the head's other
-// branches (a cluster launch needs several free slots at once) to start beside it.
+// ---------------------------------------------------------------- Q8_0 columns staged in shared memory (exact layout)
+// One warp per row, NW rows per CTA, zero cross-warp __syncthreads() reductions. Stages all NCOLS * NB Q8_1
+// activation blocks once per CTA (int2 words + pre-converted float scales, bank-conflict-free LDS.64).
+// Walks virtual warps v = 0..3 and ascending m (kb = 32*m + 8*v + lane/4), folds v in ascending order, then
+// warp_sum: bitwise identical to native_small_q80_kernel for every column.
+template<int NCOLS, int NB, int NW>
+__launch_bounds__(NW * WARP)
+__global__ void native_q8_0_staged_kernel(const Q80Block* __restrict__ w,
+                                          const Q81Block* __restrict__ x,
+                                          float* __restrict__ y, int n_out) {
+    static_assert(NB == 16 || NB == 64 || NB == 128, "NB must be 16, 64, or 128");
+    __shared__ float xs_d[NCOLS][NB];
+    __shared__ int2 xs_q[NCOLS][NB][4];
+    static_assert(sizeof(xs_d) + sizeof(xs_q) <= 48 * 1024, "fits in 48 KB static shared memory");
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP + lane;
+    pdl_wait();
+    for (int idx = tid; idx < NCOLS * NB * 4; idx += NW * WARP) {
+        const int q = idx & 3;
+        const int bi = idx >> 2;
+        const int j = bi / NB;
+        const int kb = bi - j * NB;
+        const Q81Block* blk = x + std::size_t(j) * NB + kb;
+        const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * q;
+        xs_q[j][kb][q] = make_int2(q8[0], q8[1]);
+        if (q == 0) xs_d[j][kb] = __low2float(blk->ds);
+    }
+    __syncthreads();
+    const int row = int(blockIdx.x) * NW + warp;
+    if (row >= n_out) return;
+    const int q = lane & 3;
+    const int kqs = 2 * q;
+    const int kb_lane = lane >> 2;
+    const Q80Block* wrow = w + std::size_t(row) * NB;
+    float total[NCOLS];
+    constexpr int NV = NB < 32 ? (NB / 8) : 4;
+    constexpr int NM = NB < 32 ? 1 : (NB / 32);
+#pragma unroll
+    for (int v = 0; v < NV; ++v) {
+        float sv[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) sv[j] = 0.0f;
+#pragma unroll
+        for (int m = 0; m < NM; ++m) {
+            const int kb = 32 * m + 8 * v + kb_lane;
+            const Q80Block* b = wrow + kb;
+            const int v0 = load_int_b2(b->qs, kqs);
+            const int v1 = load_int_b2(b->qs, kqs + 1);
+            const float d0 = __half2float(b->d);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const int2 u = xs_q[j][kb][q];
+                int sumi = 0;
+                sumi = DP4A(v0, u.x, sumi);
+                sumi = DP4A(v1, u.y, sumi);
+                sv[j] += d0 * xs_d[j][kb] * float(sumi);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            if (v == 0) total[j] = sv[j];
+            else total[j] += sv[j];
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        float t = total[j];
+        if constexpr (NV < 4) t += 0.0f;
+        t = warp_sum(t);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = t;
+    }
+}
+
+template<int NCOLS>
+bool launch_q8_0_staged(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    if (n_out < 128) return false;
+    const auto* w = static_cast<const Q80Block*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if (n_out >= 1024) {
+        constexpr int NW = 8;
+        const dim3 grid(unsigned((n_out + NW - 1) / NW)), threads(WARP, NW);
+        switch (n_in) {
+        case 512:  launch_pdl(native_q8_0_staged_kernel<NCOLS, 16,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 2048: launch_pdl(native_q8_0_staged_kernel<NCOLS, 64,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 4096: launch_pdl(native_q8_0_staged_kernel<NCOLS, 128, NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        default: return false;
+        }
+    } else {
+        constexpr int NW = 4;
+        const dim3 grid(unsigned((n_out + NW - 1) / NW)), threads(WARP, NW);
+        switch (n_in) {
+        case 512:  launch_pdl(native_q8_0_staged_kernel<NCOLS, 16,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 2048: launch_pdl(native_q8_0_staged_kernel<NCOLS, 64,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 4096: launch_pdl(native_q8_0_staged_kernel<NCOLS, 128, NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        default: return false;
+        }
+    }
+}
+
+// ---------------------------------------------------------------- IQ4_XS columns at n_in = 2048 (exact layout)
+// At n_in = 2048 (8 blocks per row < BPI = 16), the generic 4-warp kernel leaves warps 2..3 idle.
+// Here 1 warp owns 1 row, staging all NCOLS * 64 Q8_1 blocks bank-conflict-free in shared memory (18 KB at NCOLS=8),
+// with zero dead warps and zero cross-warp __syncthreads(), bitwise identical to native_iq4_xs_mmvq_kernel.
+template<int NCOLS, int NW>
+__launch_bounds__(NW * WARP)
+__global__ void native_iq4_xs_n2048_multi_kernel(const IQ4XSBlock* __restrict__ w,
+                                                 const Q81Block* __restrict__ x,
+                                                 float* __restrict__ y, int n_out) {
+    __shared__ int xs_q[NCOLS][2][8][WARP];
+    __shared__ float xs_d[NCOLS][2][WARP];
+    const int lane = int(threadIdx.x);
+    const int warp = int(threadIdx.y);
+    const int tid = warp * WARP + lane;
+    pdl_wait();
+    for (int idx = tid; idx < NCOLS * 64 * 8; idx += NW * WARP) {
+        const int wi = idx & 7;
+        const int bi = idx >> 3;
+        const int col = bi >> 6;
+        const int blk = bi & 63;
+        const Q81Block* xb = x + std::size_t(col) * 64 + blk;
+        xs_q[col][blk >> 5][wi][blk & 31] = reinterpret_cast<const int*>(xb->qs)[wi];
+        if (wi == 0) xs_d[col][blk >> 5][blk & 31] = __low2float(xb->ds);
+    }
+    __syncthreads();
+    const int row = int(blockIdx.x) * NW + warp;
+    if (row >= n_out) return;
+    const int kqs = 4 * (lane & 7);
+    const IQ4XSBlock* wrow = w + std::size_t(row) * 8;
+    float total[NCOLS];
+#pragma unroll
+    for (int v = 0; v < 2; ++v) {
+        const int kbx = 4 * v + (lane >> 3);
+        const IQ4XSTraits::W wv = IQ4XSTraits::load(wrow + kbx, kqs);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            int sumi = 0;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int u0 = xs_q[j][v][q][lane];
+                const int u1 = xs_q[j][v][q + 4][lane];
+                sumi = DP4A(wv.v[q].x, u0, sumi);
+                sumi = DP4A(wv.v[q].y, u1, sumi);
+            }
+            sumi *= wv.ls - 32;
+            const float d = wv.dw * xs_d[j][v][lane];
+            const float term = 0.0f + d * sumi;
+            if (v == 0) total[j] = term;
+            else total[j] += term;
+        }
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float t = warp_sum(total[j] + 0.0f);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = t;
+    }
+}
+
+template<int NCOLS>
+bool launch_iq4_xs_n2048(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
+    if (n_in != 2048) return false;
+    const auto* w = static_cast<const IQ4XSBlock*>(weights);
+    const auto* x = static_cast<const Q81Block*>(x_q8_1);
+    if (n_out >= 1024) {
+        constexpr int NW = 8;
+        const dim3 grid(unsigned((n_out + NW - 1) / NW)), threads(WARP, NW);
+        launch_pdl(native_iq4_xs_n2048_multi_kernel<NCOLS, NW>, grid, threads, 0, s, w, x, y, n_out);
+    } else {
+        constexpr int NW = 4;
+        const dim3 grid(unsigned((n_out + NW - 1) / NW)), threads(WARP, NW);
+        launch_pdl(native_iq4_xs_n2048_multi_kernel<NCOLS, NW>, grid, threads, 0, s, w, x, y, n_out);
+    }
+    return true;
+}
+
+// Rows up to kStagedMaxBlocks blocks, at least kStagedRowsPerSm per SM. Each warp takes kStagedRowsPerWarp rows
+// (1 row at NB == 8 to avoid register spills on Volta): the staging is shared by enough rows, and the blocks still
+// end often enough for the kernels of the head's other branches to start beside it.
 template<int NCOLS>
 bool launch_q6_k_staged(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const int sms = device_sms();
-    if (n_in / 256 >= kStagedMaxBlocks || sms == 0 || n_out < kStagedRowsPerSm * sms) return false;
-    constexpr int kRowsPerBlock = kStagedWarps * kStagedRowsPerWarp;
-    const dim3 grid(unsigned((n_out + kRowsPerBlock - 1) / kRowsPerBlock)), threads(WARP, kStagedWarps);
+    const int nb = n_in / 256;
+    if (nb > kStagedMaxBlocks || sms == 0 || n_out < kStagedRowsPerSm * sms) return false;
+    const int rpw = (nb == 8 ? 1 : kStagedRowsPerWarp);
+    const int rows_per_block = kStagedWarps * rpw;
+    const dim3 grid(unsigned((n_out + rows_per_block - 1) / rows_per_block)), threads(WARP, kStagedWarps);
     const auto* w = static_cast<const Q6KBlock*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    switch (n_in / 256) {
+    switch (nb) {
     case 1: launch_pdl(native_q6_k_staged_kernel<NCOLS, 1>, grid, threads, 0, s, w, x, y, n_out); return true;
     case 2: launch_pdl(native_q6_k_staged_kernel<NCOLS, 2>, grid, threads, 0, s, w, x, y, n_out); return true;
     case 3: launch_pdl(native_q6_k_staged_kernel<NCOLS, 3>, grid, threads, 0, s, w, x, y, n_out); return true;
@@ -1318,6 +1513,7 @@ bool launch_q6_k_staged(const void* weights, const void* x_q8_1, float* y, int n
     case 5: launch_pdl(native_q6_k_staged_kernel<NCOLS, 5>, grid, threads, 0, s, w, x, y, n_out); return true;
     case 6: launch_pdl(native_q6_k_staged_kernel<NCOLS, 6>, grid, threads, 0, s, w, x, y, n_out); return true;
     case 7: launch_pdl(native_q6_k_staged_kernel<NCOLS, 7>, grid, threads, 0, s, w, x, y, n_out); return true;
+    case 8: launch_pdl(native_q6_k_staged_kernel<NCOLS, 8>, grid, threads, 0, s, w, x, y, n_out); return true;
     default: return false;
     }
 }
@@ -1332,11 +1528,18 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out);
         return;
     }
+    if constexpr (std::is_same_v<F, Q80Traits>) {
+        if (launch_q8_0_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
     if constexpr (std::is_same_v<F, Q6KTraits>) {
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
     }
+    if constexpr (std::is_same_v<F, IQ4XSTraits>) {
+        if (launch_iq4_xs_n2048<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
     const dim3 threads(WARP, WARPS);
-    if (n_in / F::DIV < F::BPI) {
+    const int bpr = n_in / F::DIV;
+    if (bpr < F::BPI || (bpr == F::BPI && n_out >= 1024)) {
         constexpr int ROWS = 2;
         const unsigned blocks = unsigned((std::size_t(n_out) + ROWS - 1) / ROWS);
         launch_pdl(native_mmvq_multi_kernel<F, NCOLS, WARPS, ROWS>, dim3(blocks), threads, 0, s, w, x, y, n_in, n_out);
@@ -1666,7 +1869,10 @@ void small_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
     if (ncols > 1) {
-        launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        if constexpr (std::is_same_v<Weight, Q80Block>)
+            launch_multi<Q80Traits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        else
+            launch_multi<SmallTraits<Weight, Qi>>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
         launch_check();
         return;
     }

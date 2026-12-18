@@ -96,7 +96,8 @@ struct Prefill::Run::Chunk::Experts {
     // keep MMQ.  A native pack's layer takes the native kernels
     // (moe_fused_iq.hpp) where they cover its two formats, else MMQ (or the FP16 path: IQ1_M).
     const basalt::kernels::cpu::ExpertLayout& lay = basalt::kernels::cpu::expert_layout();
-    const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
+    const bool volta_fp16_l = volta_fp16_moe_for(T);
+    const bool use_mmq = !volta_fp16_l && mmq_plan().any && mmq_plan().layer[(size_t) l];
     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
     const int mmq_ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;   // the up rows' type
@@ -218,14 +219,14 @@ struct Prefill::Run::Chunk::Experts::Group {
     int32_t* src_h = grp_mapped ? m.grp_host + 2 * m.grp_tk : m.src_host.data();
     const bool cpu_maybe = owner.cpu_pool_ != nullptr && !stream_all && m.src != nullptr && lay.native &&
                            owner.next_ == nullptr && owner.stage_lb_ == 0;
-    const bool pre_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
+    const bool pre_mmq = use_mmq;
     std::vector<char> on_peer;
     int64_t rows_local = T * K, rows_peer = 0;
     std::vector<int32_t> order, order_peer;
     // a gate/up slot (gate rows, then up rows) and the gate's bytes in it; mmq_gub - mmq_gb or less are the up's
-    const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, 640, N) : 0;
-    const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, 640, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, 640, N) : 0;
-    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, 640) : 0;
+    const size_t mmq_gub = use_mmq ? mmq::gu_slot_bytes(mmq_gt, mmq_ut, FF, N) : 0;
+    const size_t mmq_gb = use_mmq ? mmq::matrix_bytes(mmq_gt, FF, N) : 0, mmq_ub = use_mmq ? mmq::matrix_bytes(mmq_ut, FF, N) : 0;
+    const size_t mmq_db = use_mmq ? mmq::matrix_bytes(mmq_dt, N, FF) : 0;
     int stage_next = 0;
     std::vector<int> stage_of, job_of;
     Chunk::StagerDone stager_done{nullptr};

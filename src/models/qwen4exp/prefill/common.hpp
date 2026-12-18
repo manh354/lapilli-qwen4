@@ -9,14 +9,15 @@
 #include <chrono>
 #include <cstdlib>
 #include <cuda_runtime.h>
+#include <limits>
 #include <string>
 
 namespace basalt::prefill::detail {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-constexpr int64_t N = basalt::kernels::cpu::H, HC = 4, D = N * HC, LR = 256, K = basalt::kernels::cpu::K, NE = basalt::kernels::cpu::NE;
-constexpr int64_t C = 10240, ZV = 6144, HV = 48;
+constexpr int64_t N = basalt::kernels::cpu::H, HC = 4, D = N * HC, LR = 256, K = basalt::kernels::cpu::K, NE = basalt::kernels::cpu::NE, FF = basalt::kernels::cpu::FF;
+constexpr int64_t HV = 32, ZV = 4096, C = 8192;   // Qwen4 GDN: 32 value heads x 128; conv channels 2*16*128 + 32*128
 // staging holds the largest blob of the pack (a native pack's blobs differ per layer)
 inline int64_t MAXBLOB() { return (int64_t) basalt::kernels::cpu::expert_layout().max_blob; }
 // host->device expert staging ring of a chunk below stream_all_min(): two groups of MMQ_GROUP experts, so a slot is
@@ -91,11 +92,38 @@ inline int64_t early_act_upmix_min() {
     }();
     return v;
 }
+// (Lapilli) BASALT_PREFILL_RING overrides the streamed ring depth (clamped to [STAGE + 1, kPrefillRingDeep]).
+// Unset: 64 on Volta (saves 736 MiB / ~402 cache slots at T=16384 with zero copy-engine stall), upstream defaults elsewhere.
+inline int prefill_ring_cap(bool deep) {
+    static const int env = [] {
+        const char* e = std::getenv("BASALT_PREFILL_RING");
+        return (e != nullptr && *e != '\0') ? std::atoi(e) : -1;
+    }();
+    if (env > 0) return std::max(STAGE + 1, std::min(env, kPrefillRingDeep));
+    if (volta_primary()) return 64;
+    return deep ? kPrefillRingDeep : kPrefillRing;
+}
+// (Lapilli) BASALT_VOLTA_FP16_MOE=0 disables Volta expert-local FP16 TC MoE (forces MMQ dp4a), =<min_T> (>0)
+// sets minimum chunk token count T. Unset: enabled on Volta (sm_70..74) for T >= 1536, disabled elsewhere.
+inline int64_t volta_fp16_moe_min_tokens() {
+    static const int64_t v = []() -> int64_t {
+        const char* e = std::getenv("BASALT_VOLTA_FP16_MOE");
+        if (e != nullptr && *e != '\0') {
+            const int64_t n = std::atoll(e);
+            return n <= 0 ? std::numeric_limits<int64_t>::max() : n;
+        }
+        return volta_primary() ? (int64_t) 1536 : std::numeric_limits<int64_t>::max();
+    }();
+    return v;
+}
+bool volta_fp16_moe_enabled();
+inline bool volta_fp16_moe_for(int64_t T) { return volta_fp16_moe_enabled() && T >= volta_fp16_moe_min_tokens(); }
 // (a prompt peer's streamed share and the fused kernels' batches follow the ring's size: those keep 256)
 inline int ring_slots(size_t T) {
-    if ((int64_t) T < stream_all_min()) return std::min(g_ring_depth, STAGE + 2 * ahead_slots(T));
+    if ((int64_t) T < stream_all_min())
+        return std::min(g_ring_depth, copy_ahead_on() ? STAGE + 2 * ahead_slots(T) : STAGE);
     const bool deep = (int64_t) T >= kDeepRingTokens && !fused_ring();
-    return std::min(g_ring_depth, deep ? kPrefillRingDeep : kPrefillRing);
+    return std::min(g_ring_depth, prefill_ring_cap(deep));
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
 inline double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }

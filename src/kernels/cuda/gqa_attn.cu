@@ -1018,6 +1018,34 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream);
 }
 
+void gqa_window_attn_causal(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv,
+                            int head_dim, int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch,
+                            int64_t scratch_cells, float* out, void* stream) {
+    // the same window with the causal row bound: row t sees [pos0 + t - window + 1, pos0 + t + 1); `hi` only sizes the
+    // scratch span (must be >= the last row's bound: pass pos0 + T).
+    if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
+        (head_dim != 128 && head_dim != 256) || hi < pos0 + T) {
+        basalt::log::error("basalt", "gqa_window_attn_causal: invalid arguments");
+        std::exit(1);
+    }
+    Range r;
+    r.pos0 = pos0;
+    r.hi = hi;
+    r.window = window;
+    r.cap = cap;
+    r.causal = 1;
+    const int64_t lo = std::max<int64_t>(0, pos0 - window + 1);
+    r.base = (int) (lo / CHUNK);
+    const int used = (int) ((hi + CHUNK - 1) / CHUNK) - r.base;
+    const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;
+    if (used > n_chunks) {
+        basalt::log::error("basalt", "gqa_window_attn_causal: the window passes its scratch");
+        std::exit(1);
+    }
+    if (head_dim == 128) launch_window<128>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream);
+    else launch_window<256>(q, k_cache, v_cache, n_head, n_kv, r, T, scratch, n_chunks, out, (cudaStream_t) stream);
+}
+
 void gqa_prompt_plan_device(int device) { plan_device.store(device, std::memory_order_relaxed); }
 
 size_t gqa_prompt_split_floats(int64_t T, int n_head, int splits) {

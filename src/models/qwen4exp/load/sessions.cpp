@@ -94,7 +94,7 @@ int sessions(Context& context) {
                          (unsigned long long) (total_b >> 20));
             return 1;
         }
-        if (!st.dense.load(o.native_shards, st.wt, err, true, 0, -1, nullptr, 0, context.reads)) {
+        if (!st.dense.load(o.native_shards, st.wt, err, true, 0, g.n_layers, nullptr, 0, context.reads)) {
             basalt::log::error("basalt generate", "layer split, CUDA%d native dense projections: %s", st.dev,
                          err.c_str());
             return 1;
@@ -415,6 +415,10 @@ int sessions(Context& context) {
         // with a layer split across GPUs the drafter stays on CUDA0 (the fastest card) and reads the last stage's
         // residual rows through a relay
         if (!o.mtp.empty() && !mtp.load(basalt::core::MtpFiles::from(srcs), draft_geometry, ss, pipe_want ? basalt::core::kMtpChainMax : o.spec, *context.reads, err, o.mtp_window)) { basalt::log::error("basalt generate", "%s%s", err.c_str(), vram_free_note().c_str()); return 1; }
+        // V100 fix: the MTP dense/experts reads are queued in the shared LoadPlan by mtp.load; run them now (nothing else in this branch does).
+        if (context.loader != nullptr && context.reads != nullptr && !context.loader->run(*context.reads, err)) {
+            basalt::log::error("basalt generate", "the deferred load plan failed: %s", err.c_str()); return 1;
+        }
         mtp.set_ple_session(&ss);
     }
     basalt::core::qsa_set_kv_elastic(0);   // every later state: whole

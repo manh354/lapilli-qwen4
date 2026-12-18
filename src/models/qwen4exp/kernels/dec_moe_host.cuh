@@ -111,7 +111,7 @@ void dec_moe_glue(const NativeExpertLayout& L, const DmGlueArgs& a_in, void* scr
     launch_dependent(swiglu_q8_1_entries_pdl_kernel, dim3((unsigned) ((nh + 255) / 256)), s, (const float*) gate,
                      (const float*) up, (const int32_t*) P->start, (const int32_t*) P->counts, (int) L.n_ff, hq);
     check("dec_moe_glue/swiglu");
-    const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
+    const int d_rows = down_multi_rows(L.d_type, L.n_ff);
     const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) gy);
     switch (L.d_type) {
 #define DM_DOWN(T) case T: launch_down<T>(gd, s, P->ptr, P->start, P->counts, P->dst, hq, L, out, true); break;
@@ -294,6 +294,16 @@ bool dec_moe_formats_ok(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, i
 #undef DM_PAIR_OK
         default: break;
     }
+    // Qwen4 (n_embd 2048, n_ff 512): gate/up IQ4_XS / Q4_K / Q5_K with down Q5_K / Q6_K.  The device plan runs on
+    // CUDA0's entries through the grouped kernels (native_expert_grouped), which cover these formats; glue, the
+    // vram tail and the peer kernels keep their own lists, so those stay off for these pairs (not in DM_PAIRS).
+    if (up_type < 0 || up_type == gu_type) {
+        const bool qwen4 = (gu_type == 23 && d_type == 13) || (gu_type == 12 && d_type == 13) ||
+                           (gu_type == 13 && d_type == 14);
+        if (qwen4 && n_ff > 0 && n_ff % 32 == 0 && n_ff <= 640 && n_embd % 256 == 0 && !iq_old_kernels() &&
+            !native_grouped_v1())
+            return true;
+    }
     return pair && gu && d && n_ff == 640 && n_embd % 256 == 0 && !iq_old_kernels() && !native_grouped_v1();
 }
 
@@ -460,7 +470,7 @@ void dec_moe_vram(const NativeExpertLayout& L, const DmPlan* plan, const void* x
         const long long nh = (long long) cap * L.n_ff;
         swiglu_q8_1_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, plan->start, plan->counts,
                                                                                 (int) L.n_ff, hq);
-        const int d_rows = kDown40Type(L.d_type) ? 32 : (L.d_type == 42 ? 16 : 8);
+        const int d_rows = down_multi_rows(L.d_type, L.n_ff);
         const dim3 gd((unsigned) ((L.n_embd + d_rows - 1) / d_rows), (unsigned) cap);
         switch (L.d_type) {
 #define DM_DOWN(T) case T: launch_down<T>(gd, s, plan->ptr, plan->start, plan->counts, plan->dst, hq, L, out); break;

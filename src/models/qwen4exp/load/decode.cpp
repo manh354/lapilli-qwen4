@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/decode/dflash.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -9,6 +10,7 @@ int decode(Context& context) {
     auto& g = *context.g;
     auto& arena = *context.arena;
     auto& wt = *context.wt;
+    auto& srcs = *context.srcs;
     auto& ss = *context.ss;
     auto& sbuf = *context.sbuf;
     auto& db = *context.db;
@@ -78,12 +80,19 @@ int decode(Context& context) {
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             return fatal_start_error(err);
         }
-        const bool use_mtp = !o.mtp.empty();
+        const bool use_dflash = !srcs.dflash.empty();
+        auto& dflash = basalt::core::DflashDrafter::instance();
+        if (use_dflash) {
+            if (!dflash.load(srcs.dflash, &native_head, g.n_embd, n_vocab, err)) return fatal_start_error(err);
+            ver.set_dflash_taps(dflash.verify_taps());
+        }
+        const bool use_mtp = !o.mtp.empty() && !use_dflash;
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             return fatal_start_error(err);
         }
         ver.set_sampling(sp);   // the CLI's own sampling; no penalties here
         if (use_mtp) mtp.begin_request(o.tokens.data(), (int64_t) o.tokens.size());
+        if (use_dflash && !dflash.prompt_context(spec_pos, err)) return fatal_start_error(err);
         drive.d.plan = ver.plan_sink();
         drive.d.pcie_num = (int) (o.pcie_frac * 256.0 + 0.5);
         if (drive.d.pcie_num < 0) drive.d.pcie_num = 0;
@@ -197,6 +206,7 @@ int decode(Context& context) {
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        int dflash_T = S_mtp;
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
         if (use_mtp && !mtp.prewarm(err)) {
             basalt::log::error("basalt", "mtp: capturing the draft graphs failed: %s", err.c_str());
@@ -220,6 +230,7 @@ int decode(Context& context) {
                 while (T < S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
             }
             if (first_window) T = 1;
+            if (use_dflash && !first_window) T = dflash_T;
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
@@ -239,7 +250,7 @@ int decode(Context& context) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : use_mtp ? drafts[(size_t) i - 1]
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_dflash) ? drafts[(size_t) i - 1]
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                 window[(size_t) i] = d;
@@ -293,8 +304,20 @@ int decode(Context& context) {
             }
             if (use_mtp && !from_sfx) cum_adapt.observe(dprob.data(), T - 1, a);
             if (use_mtp) mtp.set_cum_th(cum_adapt.th());
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
-                                 mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data());
+            bool drafted = true;
+            if (use_dflash) {
+                if ((int64_t) produced.size() < o.max_new) {
+                    const int nd = dflash.after_window(p, a + 1, outv[(size_t) a], drafts.data(), dprob.data(),
+                                                       (int) (S_mtp - 1), err);
+                    if (nd < 0) return fatal_start_error(err);
+                    // DFLASH_T=N (diagnostic): fixed window size (compare attention variants on one trajectory)
+                    static const int forced_t = [] { const char* e = std::getenv("DFLASH_T"); return e ? std::atoi(e) : 0; }();
+                    dflash_T = forced_t > 0 ? std::max(1, std::min(forced_t, nd + 1)) : policy.window(dprob.data(), nd);   // stated chances -> window with the best expected tokens/ms
+                }
+            } else {
+                drafted = !use_mtp || (int64_t) produced.size() >= o.max_new ||
+                          mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data());
+            }
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -304,7 +327,8 @@ int decode(Context& context) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
+            if (use_dflash) { if (timed_round && !from_sfx) policy.observe_window(dprob.data(), T, a, round_ms); }
+            else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             if (rounds % 64 == 0)
                 basalt::log::info("basalt generate", "position %lld, %lld tokens, %lld rounds", (long long) p,
                              (long long) produced.size(), (long long) rounds);

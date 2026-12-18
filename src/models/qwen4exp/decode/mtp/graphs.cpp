@@ -1,4 +1,7 @@
 #include "common.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <cmath>
 
 namespace basalt::core {
 
@@ -50,6 +53,19 @@ bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
 bool MtpDrafter::record_round(int T, bool all_rows, std::string& err) {
     using namespace basalt::kernels;
     const int64_t HCN = g_->hc * g_->n_embd, NH = g_->n_head;
+    auto dump = [&](const char* tag) {
+        if (std::getenv("MTP_TRACE") == nullptr || std::getenv("MTP_NOGRAPH") == nullptr) return;
+        cudaGetLastError();
+        const cudaError_t d_sync = cudaStreamSynchronize(cs_);
+        auto f4 = [](const float* q, float* o) { if (q) cudaMemcpy(o, q, 16, cudaMemcpyDeviceToHost); else { for (int k = 0; k < 4; ++k) o[k] = -999.0f; } };
+        float r[4], h[4], e[4], m[4], y[4], sp[4], ij[4];
+        f4(R_, r); f4(h2_, h); f4(e2_, e); f4(mixed_, m); f4(y_, y); f4(sample_, sp); f4(inj_, ij);
+        float eb[4]={0,0,0,0}, en[4]={0,0,0,0}; f4(emb_, eb); f4(en_, en); int32_t tk0 = -7; if (tok_ != nullptr) cudaMemcpy(&tk0, tok_, 4, cudaMemcpyDeviceToHost);
+        std::fprintf(stderr, "MTP_TRACE dump2[%s] T=%d tok0=%d emb=%g,%g en=%g,%g\n", tag, T, (int) tk0, eb[0], eb[1], en[0], en[1]);
+        const cudaError_t d_cp = cudaGetLastError();
+        if (d_sync != cudaSuccess || d_cp != cudaSuccess) std::fprintf(stderr, "MTP_TRACE dumpERR[%s] T=%d sync=%s cp=%s\n", tag, T, cudaGetErrorString(d_sync), cudaGetErrorString(d_cp));
+        std::fprintf(stderr, "MTP_TRACE dump[%s] T=%d R=%g,%g h2=%g,%g e2=%g,%g mixed=%g,%g y=%g,%g inj=%g,%g sample=%g,%g\n", tag, T, r[0], r[1], h[0], h[1], e[0], e[1], m[0], m[1], y[0], y[1], ij[0], ij[1], sp[0], sp[1]);
+    };
     const int64_t rows = all_rows ? 2 * (int64_t) max_t_ : 2 * (int64_t) T;
     const int ra = 2 * max_t_ - 1;
     {   // the catch-up reads rows below 2T only: the draft row's records are staged with the rest
@@ -67,13 +83,16 @@ bool MtpDrafter::record_round(int T, bool all_rows, std::string& err) {
     kv_defer_ = true;
     bool ok = record_forward(T, -1, cs_, err);
     kv_defer_ = false;
+    dump("catchup");
     if (ok) {
         chain_j_ = 0;
         pre_next_ = par_;
         ok = record_forward(1, ra, cs_, err, true);
     }
     end_branches();
+    dump("full");
     if (ok) ok = step_end(0);
+    dump("end0");
     if (ok && gstamp_ != nullptr) gpu_stamp(gstamp_, 1, cs_);
     return ok;
 }

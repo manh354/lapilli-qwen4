@@ -43,6 +43,8 @@ class ChatTemplate:
         env = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
         env.filters["tojson"] = tojson
         env.globals["raise_exception"] = raise_exception
+        import re as _re  # V100 patch: transformers generation markers are no-ops at inference
+        source = _re.sub(r'\{%(-?)\s*(end)?generation\s*(-?)%\}', lambda m: '{#%s %sgeneration %s#}' % (m.group(1), m.group(2) or '', m.group(3)), source)
         self.source = source
         self.template = env.from_string(self.source)
 

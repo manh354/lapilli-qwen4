@@ -79,8 +79,9 @@ public:
         basalt::core::decode_gaps().mark(16);
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
-        runtime_.policy->observe(from_sfx, T, a, sfx_match,
-                                 std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+        if (runtime_.dflash_on) runtime_.policy->observe_window(wprob, T, a, ms);   // wprob: this window's draft chances
+        else runtime_.policy->observe(from_sfx, T, a, sfx_match, ms);
     }
     void mark_loop_end() { basalt::core::decode_gaps().mark(17); }
     void shed_low() { runtime_.shed_if_low(); }
@@ -130,6 +131,7 @@ private:
     int64_t relaxed_kept{};
     std::vector<int32_t> drafts{};
     std::vector<float> dprob{};
+    int dflash_T{1};   // the block drafter's next window (draft_window)
     basalt::core::DraftCumAdapt cum_adapt{};   // this request's draft threshold
     std::vector<int32_t> sbuf{};
     int64_t sfx_windows{};

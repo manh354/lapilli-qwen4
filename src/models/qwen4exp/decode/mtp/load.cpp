@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include "basalt/core/loader.hpp"
 
 namespace basalt::core {
 
@@ -51,7 +52,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 from.push_back(t.off);
                 const bool hc = is_hc8_matrix(t);
                 if (hc) {   // the 8-bit copy from the model file's table
-                    t.dev = hc8_table_adopt("mtp." + t.name, nullptr, (int) t.rows, (int) t.cols, plan);
+                    t.dev = hc8_table_adopt("mtp." + t.name, nullptr, (int) t.rows, (int) t.cols, &plan);
                     if (t.dev == nullptr) { err = "mtp: no 8-bit copy of " + t.name; return false; }
                     staged += t.bytes;
                     continue;
@@ -294,7 +295,7 @@ bool MtpDrafter::load(const MtpFiles& files, const ModelGeometry& g, SessionStat
                 // the copies of the matrices the blob still holds in bf16, from the model file's table
                 auto prepare = [&](const std::string& n, int rows, int cols) {
                     const uint16_t* w = bf16(n.c_str());
-                    if (w == nullptr || hc8_table_adopt("mtp." + n, w, rows, cols, plan) != nullptr) return true;
+                    if (w == nullptr || hc8_table_adopt("mtp." + n, w, rows, cols, &plan) != nullptr) return true;
                     err = "mtp: no 8-bit copy of " + n;
                     return false;
                 };

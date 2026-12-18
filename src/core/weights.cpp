@@ -172,7 +172,7 @@ bool WeightTable::index_code_bits(const PackFiles& pack, const std::string& name
 }
 
 bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
-                       const std::set<std::string>* skip, bool report_progress) {
+                       const std::set<std::string>* skip, bool report_progress, LoadPlan* /*into*/) {
     IndexText idx;
     if (!idx.open(pack.index, err)) { err = "cannot open " + pack.index.path; return false; }
 

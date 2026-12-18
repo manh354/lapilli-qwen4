@@ -287,6 +287,16 @@ static constexpr __device__ ggml_cuda_mmq_util_funcs ggml_cuda_mmq_get_util_func
             ggml_cuda_mmq_load_tiles_q5_K_dp4a<type, J, fallback>,
             ggml_cuda_mmq_vec_dot_q5_K_q8_1_dp4a<type, J, fallback>,
             ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
+    } else if constexpr (ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_Q6_K) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_q6_K_dp4a<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q6_K_q8_1_dp4a<type, J, fallback>,
+            ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
+    } else if constexpr (ggml_cuda_mmq_dp4a_type(type) && type == GGML_TYPE_IQ4_XS) {
+        return ggml_cuda_mmq_util_funcs(
+            ggml_cuda_mmq_load_tiles_iq4_xs_dp4a<type, J, fallback>,
+            ggml_cuda_mmq_vec_dot_q8_0_q8_1_dp4a<type, J, fallback>,
+            ggml_cuda_mmq_write_back_dp4a<type, J, fallback>);
     }
     switch (type) {
         case GGML_TYPE_Q2_0:

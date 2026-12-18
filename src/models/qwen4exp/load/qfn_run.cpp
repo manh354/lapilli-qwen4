@@ -1,3 +1,4 @@
+#include <cstdlib>
 // The whole start of a Flash-Next engine, in order: its stack frames hold the resources while the server runs.
 #include "basalt/core/shipped_profiles.hpp"
 #include "basalt/models/qwen4exp/shared_names.hpp"
@@ -27,7 +28,13 @@ int run_engine(Options& o, std::vector<program::GpuCard>& chosen_cards) {
             srcs.hc8.empty()) {
             return fatal_start_error(o.model + " lacks the dense, dense.index, experts, experts.layout or hc8 section");
         }
-        if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty() && o.spec >= 2) o.mtp = o.model;
+        // BASALT_NO_DFLASH=1 (diagnostic / benchmark): keep the MTP drafter on a pack that also has a dflash section
+        if (!srcs.dflash.empty() && o.spec >= 2 && std::getenv("BASALT_NO_DFLASH") == nullptr) {
+            // the pack's DFlash 2 block drafter replaces the MTP drafter (one drafter per pack)
+            o.mtp.clear();
+            o.suffix_draft = 0;
+            o.mtp_max_t = 0;
+        } else if (!srcs.mtp_dense.empty() && !srcs.mtp_dense_index.empty() && !srcs.mtp_experts.empty() && o.spec >= 2) o.mtp = o.model;
         // the expert profile: the one --expert-profile names, else the engine's for this model when it has one
         uint64_t prof_bytes = 0;
         if (!o.expert_profile.empty()) {

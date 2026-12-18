@@ -8,6 +8,14 @@
 #include <algorithm>
 #include <string>
 
+namespace basalt::core {
+namespace { uint16_t* g_dflash_ring = nullptr; int64_t g_dflash_cap = 0, g_dflash_nemb = 0; }
+void dflash_set_prefill_ring(uint16_t* ring, int64_t cap, int64_t n_embd) { g_dflash_ring = ring; g_dflash_cap = cap; g_dflash_nemb = n_embd; }
+uint16_t* dflash_prefill_ring() { return g_dflash_ring; }
+int64_t dflash_prefill_cap() { return g_dflash_cap; }
+int64_t dflash_prefill_nemb() { return g_dflash_nemb; }
+}  // namespace basalt::core
+
 namespace basalt::prefill {
 using namespace detail;
 
@@ -39,6 +47,26 @@ bool Prefill::Run::Chunk::layer(int64_t l) {
         // the attention half reads only the BF16 and FP16 images of the mixed rows
         up_mix(m.gemm, (const uint16_t*) wu->data, m.lo16, m.gated, m.R, m.grs, (const float*) wn->data,
                half == 0 ? nullptr : m.mixed, m.mixed_bf, m.mixed_h, T, m.cs);
+        if (half == 0 && basalt::core::dflash_prefill_ring() != nullptr) {   // DFlash 2 prompt taps: the hidden feeding layer l
+            static const int kDflashTl[5] = {19, 23, 27, 31, 35};
+            for (int k = 0; k < 5; ++k) {
+                if (l != (int64_t) kDflashTl[k] + 1) continue;
+                uint16_t* ring = basalt::core::dflash_prefill_ring();
+                const int64_t cap = basalt::core::dflash_prefill_cap(), Nd = basalt::core::dflash_prefill_nemb();
+                const int64_t take = std::min<int64_t>(T, cap);
+                for (int64_t r = T - take; r < T;) {
+                    const int64_t cell = ((p0 + r) % cap + cap) % cap;
+                    const int64_t run = std::min<int64_t>(T - r, cap - cell);
+                    if (cudaMemcpyAsync(ring + ((size_t) k * (size_t) cap + (size_t) cell) * (size_t) Nd, m.mixed_bf + (size_t) r * (size_t) Nd,
+                                        (size_t) run * (size_t) Nd * sizeof(uint16_t), cudaMemcpyDeviceToDevice, m.cs) != cudaSuccess) {
+                        err = "prefill: dflash tap copy failed";
+                        return false;
+                    }
+                    r += run;
+                }
+                break;
+            }
+        }
         // a big chunk's peer activations leave now, before the routing (a small chunk's leave from Group::group, behind the
         // routing's copy)
         if (half != 0 && T >= early_act_upmix_min() && ppc != nullptr && ppc->share && !stream_all && mmq_plan().any &&

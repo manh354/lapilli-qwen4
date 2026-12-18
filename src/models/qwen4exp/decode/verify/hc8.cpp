@@ -20,7 +20,7 @@ using namespace verify_detail;
 
 bool hc8_table_has(const std::string& name, int rows, int cols) { return basalt::core::hc8_find(name, rows, cols) != nullptr; }
 
-const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols) {
+const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols, class LoadPlan* /*plan*/) {
     const Hc8Copy* c = hc8_find(name, rows, cols);
     if (c == nullptr) return nullptr;
     return basalt::kernels::hc8_upload(w, c->q(), c->s(), rows, cols);
@@ -57,7 +57,7 @@ uint64_t Verifier::hc8_plan_bytes(const std::function<bool(const std::string&)>&
     return total;
 }
 
-bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, std::string& err) {
+bool Verifier::prepare_hc8(const WeightTable& wt, const ModelGeometry& g, class LoadPlan& /*reads*/, std::string& err) {
     if (!basalt::kernels::hc8_enabled()) return true;
     const std::vector<Hc8Tensor> tensors = hc8_tensors(g);
     const uint64_t total = hc8_plan_bytes([&](const std::string& n) { return wt.find(n) != nullptr; }, g);

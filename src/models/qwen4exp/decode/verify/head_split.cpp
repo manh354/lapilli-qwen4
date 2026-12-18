@@ -37,10 +37,10 @@ static int hs_plan(size_t rb, int type, int V, int N, int T, int dev0, int dev1)
 // The two-stage head's split on a slower peer: each card screens its rows' top six bits at its own bandwidth, and the
 // peer's share also pays its input's and its list's trips over the host, so it takes a little less than its bandwidth's
 // share.  CUDA0's rows (0: no split).
-static int hs_plan_two(int V, int dev0, int dev1) {
+static int hs_plan_two(int V, int N, int dev0, int dev1) {
     const double bw0 = card_bandwidth(dev0), bw1 = card_bandwidth(dev1);
     if (bw0 <= 0.0 || bw1 <= 0.0 || bw1 >= bw0) return 0;
-    constexpr double screen_row = 2080.0, hand_off = 20e-6;   // the bytes a row's screen reads; the trips and the list
+    const double screen_row = (double) (N / 32) * 26.0, hand_off = 20e-6;   // the bytes a row's screen reads; the trips and the list
     const double c0 = screen_row / bw0, c1 = screen_row / bw1;
     const double r1 = ((double) V * c0 - hand_off) / (c0 + c1);   // r1 c1 + hand_off = (V - r1) c0
     const int rows = (int) (((double) V - r1) / 256.0) * 256;
@@ -49,7 +49,7 @@ static int hs_plan_two(int V, int dev0, int dev1) {
 
 bool Verifier::hs_two_stage(int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
     return dev1 >= 0 && dev1 != dev0 && type == 8 && basalt::kernels::q80p_supported((int) n_embd, std::min(max_t, 8)) &&
-           hs_plan_two((int) n_vocab, dev0, dev1) > 0;
+           hs_plan_two((int) n_vocab, (int) n_embd, dev0, dev1) > 0;
 }
 
 // the peer's copy of the input: the q8_1 columns, then the list length
@@ -58,7 +58,7 @@ static size_t hs_two_input_bytes(int N, int T) { return basalt::kernels::q80p_vh
 int64_t Verifier::hs_peer_bytes(size_t row_bytes, int type, int64_t n_vocab, int64_t n_embd, int max_t, int dev0, int dev1) {
     if (dev1 < 0 || dev1 == dev0) return 0;
     if (hs_two_stage(type, n_vocab, n_embd, max_t, dev0, dev1)) {
-        const int64_t r1 = n_vocab - hs_plan_two((int) n_vocab, dev0, dev1);
+        const int64_t r1 = n_vocab - hs_plan_two((int) n_vocab, (int) n_embd, dev0, dev1);
         return r1 * (int64_t) row_bytes + (int64_t) hs_two_input_bytes((int) n_embd, max_t) + (int64_t) max_t * r1 * 4 +
                (int64_t) basalt::kernels::q80p_vhead_scratch_bytes();
     }
@@ -75,7 +75,7 @@ void Verifier::hs_init() {
     const size_t rb = head_->row_bytes();
     if (head_->planes() && head_keep_d_ != nullptr && le_ >= g_->n_layers &&
         hs_two_stage(head_->type(), V, N, T, device_, dm_->pdev)) {   // the two-stage head's split
-        const int rows = hs_plan_two(V, device_, dm_->pdev), r1 = V - rows;
+        const int rows = hs_plan_two(V, N, device_, dm_->pdev), r1 = V - rows;
         const size_t xk = hs_two_input_bytes(N, T), lb = basalt::kernels::q80p_vhead_list_bytes(8, r1);
         bool ok;
         {
@@ -86,7 +86,7 @@ void Verifier::hs_init() {
                  cudaMemset(hs_scr_, 0, basalt::kernels::q80p_vhead_scratch_bytes()) == cudaSuccess;
             ok = ok && cudaMemcpyPeer(hs_w_, dm_->pdev, (const uint8_t*) head_->weights() + (size_t) rows * rb, device_,
                                       (size_t) r1 * rb) == cudaSuccess && cudaDeviceSynchronize() == cudaSuccess;
-            if (ok) basalt::kernels::q80p_vhead_prepare();   // launched behind the peer's persistent window later
+            if (ok) basalt::kernels::q80p_vhead_prepare(N);   // launched behind the peer's persistent window later
         }
         {
             const OnDevice on(device_);

@@ -313,7 +313,7 @@ int prompt_split(Context& context) {
                 add_foreign(st.lo, st.hi, st.skip);
                 basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
                 ok = basalt::core::WeightTable::pool_bytes(pack_files, st.pool, err, &st.skip) &&
-                     basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, native, err);
+                     basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, g.n_layers, native, err);
                 basalt::core::NativeDense::set_layer_range(-1, -1);
                 st.arena_bytes = (st.pool + 255) / 256 * 256;
                 st.image_bytes = st.arena_bytes + basalt::core::NativeDense::slab_bytes(native);
@@ -355,7 +355,7 @@ int prompt_split(Context& context) {
                   st.wt.load(pack_files, w_at, st.pool, err, &st.skip, false);
         if (ok) {
             basalt::core::NativeDense::set_layer_range((int) st.lo, (int) st.hi);
-            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, -1, w_at + st.arena_bytes,
+            ok = st.dense.load(o.native_shards, st.wt, err, true, 0, g.n_layers, w_at + st.arena_bytes,
                                st.image_bytes - st.arena_bytes);
             basalt::core::NativeDense::set_layer_range(-1, -1);
         }

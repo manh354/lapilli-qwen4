@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/verify.cpp - verify operations for the persistent engine.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_state.hpp"
+#include "basalt/models/qwen4exp/decode/dflash.hpp"
 
 #include <cstdlib>   // getenv
 
@@ -128,6 +129,21 @@ int QfnRuntime::init_verify() {
                       " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
         basalt::log::info("basalt serve", "layer split: layers %s, one hand-off per window", plan_s.c_str());
     }
+    // ---- DFlash 2 block drafter: the pack's dflash section (Q8_0 weights + int8 codebooks), used instead of the MTP
+    dflash_on = false;
+    if (o.spec >= 2 && std::getenv("BASALT_NO_DFLASH") == nullptr) {
+        basalt::core::ModelSources dsrc;
+        basalt::core::model_sources(model_file, dsrc);
+        if (!dsrc.dflash.empty()) {
+            auto& df = basalt::core::DflashDrafter::instance();
+            if (!df.load(dsrc.dflash, native_head.loaded() ? &native_head : nullptr, g.n_embd, n_vocab, err)) {
+                basalt::log::error("basalt serve", "dflash: %s", err.c_str());
+                return 1;
+            }
+            basalt::core::dflash_set_prefill_ring(df.prompt_ring(), df.prompt_cap(), g.n_embd);
+            dflash_on = true;
+        }
+    }
     ver.set_route_tail_skip(o.route_tail_skip);
     ver.set_route_prior(o.route_prior);
     {   // the main stream at high priority without --batch too (measured: decode +1.4% on a short answer, +3.5% on a
@@ -147,6 +163,14 @@ int QfnRuntime::init_verify() {
     if (pipe_on && !ver_b.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max({o.spec, o.batch, 2}), err)) {
         basalt::log::error("basalt serve", "pipelined windows: %s", err.c_str());
         return 1;
+    }
+    if (dflash_on) {
+        float* df_taps = basalt::core::DflashDrafter::instance().verify_taps();
+        ver.set_dflash_taps(df_taps);
+        ver_b.set_dflash_taps(df_taps);
+        for (auto& u : stages) { u->ver.set_dflash_taps(df_taps); u->ver_b.set_dflash_taps(df_taps); }
+        if (split_same) ver_same.set_dflash_taps(df_taps);
+        basalt::log::info("basalt serve", "dflash: block drafter active (windows up to %d tokens)", (int) o.spec);
     }
     // each stage's verifier gets its stage's slot sessions
     if (o.batch > 0) {

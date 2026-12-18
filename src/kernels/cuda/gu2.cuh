@@ -328,7 +328,7 @@ __device__ __forceinline__ void rows2(const uint8_t* rowA, int row_bytes, int r,
     float sA[NC], sB[NC];
 #pragma unroll
     for (int c = 0; c < NC; ++c) sA[c] = sB[c] = 0.0f;
-    static_assert(KC == 80 || KC == 160, "a row is 2560 or 5120 values");
+    static_assert(KC == 64 || KC == 80 || KC == 160, "a row is 2048, 2560 or 5120 values");
 #pragma unroll
     for (int it = 0; it < KC / 32; ++it) {
         const int k = lane + 32 * it;
@@ -394,8 +394,8 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
             rows2<TY, 3, KC>(wr, rb, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
             e += 3;
         } else {
-            // 5120-value rows three entries at a time: the decode then fits kGu2MinBlocks' registers
-            constexpr int kNC = KC == 160 ? 3 : 6;
+            // 5120-value rows and 2048-value IQ4_XS three entries at a time: the decode then fits kGu2MinBlocks' registers
+            constexpr int kNC = (KC == 160 || (KC == 64 && TY == 23)) ? 3 : 6;
             const int m = min(n, kNC);
             rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
             e += m;
@@ -420,12 +420,13 @@ __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, in
 }  // namespace gu2
 
 template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22;
-// the grid formats and Q2_0 (the grouped launch and the peer kernel's Q2_0 build)
-template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42;
+// the grid formats, Q2_0 and IQ4_XS (the grouped launch and the peer kernel's Q2_0 build)
+template<int TG> inline constexpr bool kGu2Q2 = kGu2<TG> || TG == 42 || TG == 23;
 constexpr int GU2_ROWS = 16;   // rows per block: two a warp
-// three blocks an SM at 5120-value rows, where a format's decode fits the 80 registers that leaves (IQ2_S's and
-// IQ3_S's would spill); the 2560-value rows as they were
-template<int TG, int KC> inline constexpr int kGu2MinBlocks = KC == 160 && TG != 21 && TG != 22 ? 3 : 1;
+// three blocks an SM at 5120-value rows (where a format's decode fits the 80 registers that leaves; IQ2_S's and
+// IQ3_S's would spill) and at 2048-value IQ4_XS; the 2560-value rows as they were
+template<int TG, int KC> inline constexpr int kGu2MinBlocks =
+    ((KC == 160 && TG != 21 && TG != 22) || (KC == 64 && TG == 23)) ? 3 : 1;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>

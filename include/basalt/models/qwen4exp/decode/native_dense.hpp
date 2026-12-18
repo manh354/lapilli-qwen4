@@ -8,6 +8,7 @@
 namespace basalt::core {
 class WeightTable;
 struct PackFiles;
+class LoadPlan;
 
 // Experimental GDN/QSA/shared-expert projection overrides. Upload unchanged native GGUF
 // blocks once, then attach them to the matching canonical WeightRef. Unsupported
@@ -26,7 +27,7 @@ public:
     /// object allocates and owns.
     bool load(const std::vector<std::string>& shards, WeightTable& table, std::string& err,
               bool include_ple_key = false, int64_t layer_lo = 0, int64_t layer_hi = -1, void* slab_at = nullptr,
-              uint64_t slab_cap = 0);
+              uint64_t slab_cap = 0, LoadPlan* into = nullptr);
     /// The bytes of the block the matrices of `plan_bytes`' total take (their alignment included).
     static uint64_t slab_bytes(uint64_t plan_total);
     /// Plan v0.3 P1: the canonical tensor names `load` would serve natively from these shards (eligible name,

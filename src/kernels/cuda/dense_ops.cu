@@ -421,6 +421,69 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
     }
 }
 
+// candidate_path_kernel with int8 codebooks: pred/succ are [vocab][rank] int8, one float scale per row (value = q * scale).
+__global__ void candidate_path_q8_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
+                                         const int8_t* __restrict__ pred, const float* __restrict__ pred_scale,
+                                         const int8_t* __restrict__ succ, const float* __restrict__ succ_scale,
+                                         int rank, const int32_t* __restrict__ anchor, int n, int32_t* __restrict__ ids,
+                                         float* __restrict__ conf, CandidateDraw draw) {
+    extern __shared__ float ph[];   // [rank]
+    __shared__ float score[64];
+    __shared__ int32_t prev_s;
+    const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
+    if (r == 0) prev_s = *anchor;
+    __syncthreads();
+    for (int p = 0; p < n; ++p) {
+        const float* row = lp_rows + (size_t) p * stride;
+        const float ps = pred_scale[prev_s];
+        ph[r] = (float) pred[(size_t) prev_s * rank + r] * ps * h[(size_t) p * rank + r];
+        __syncthreads();
+        for (int k = warp; k < top; k += warps) {
+            const int32_t cand = __float_as_int(row[2 + 2 * k]);
+            float v = 0.0f;
+            if (cand >= 0) {
+                const float sc = succ_scale[cand];
+                for (int i = lane; i < rank; i += 32) v += ph[i] * ((float) succ[(size_t) cand * rank + i] * sc);
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+            if (lane == 0) score[k] = cand >= 0 ? row[3 + 2 * k] + v : -1e30f;
+        }
+        __syncthreads();
+        if (r == 0) {
+            int best = 0;
+            for (int k = 1; k < top; ++k)
+                if (score[k] > score[best]) best = k;
+            float z = 0.0f;
+            for (int k = 0; k < top; ++k) z += expf(score[k] - score[best]);
+            int pick = best;
+            if (draw.temperature > 0.0f) {
+                const float inv_t = 1.0f / draw.temperature;
+                float zt = 0.0f;
+                for (int k = 0; k < top; ++k) zt += expf((score[k] - score[best]) * inv_t);
+                const float u = philox_uniform(draw.seed, (uint64_t) (draw.pos0 + p), kPhiloxDraft) * zt;
+                float cum = 0.0f;
+                bool found = false;
+                for (int k = 0; k < top; ++k) {
+                    const float e = expf((score[k] - score[best]) * inv_t);
+                    if (draw.q_p) draw.q_p[(size_t) p * top + k] = e / zt;
+                    cum += e;
+                    if (!found && u < cum) { pick = k; found = true; }
+                }
+            } else if (draw.q_p) {
+                for (int k = 0; k < top; ++k) draw.q_p[(size_t) p * top + k] = k == best ? 1.0f : 0.0f;
+            }
+            if (draw.q_ids)
+                for (int k = 0; k < top; ++k) draw.q_ids[(size_t) p * top + k] = __float_as_int(row[2 + 2 * k]);
+            const int32_t id = __float_as_int(row[2 + 2 * pick]);
+            ids[p] = id;
+            conf[p] = 1.0f / z;
+            prev_s = id;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, float* __restrict__ out,
                                  int64_t n, int n_head) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -670,6 +733,20 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     }
     candidate_path_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw);
     check("candidate_path");
+}
+
+void candidate_path_q8(const float* lp_rows, int stride, int top, const float* h, const int8_t* pred,
+                       const float* pred_scale, const int8_t* succ, const float* succ_scale, int rank,
+                       const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw, void* stream) {
+    if (n <= 0) return;
+    if (top > 64 || rank % 32 || rank > 1024) {
+        basalt::log::error("basalt", "candidate_path_q8: %d candidates of rank %d", top, rank);
+        std::exit(1);
+    }
+    candidate_path_q8_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(lp_rows, stride, top, h, pred,
+                                                                                               pred_scale, succ, succ_scale,
+                                                                                               rank, anchor, n, ids, conf, draw);
+    check("candidate_path_q8");
 }
 
 void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {

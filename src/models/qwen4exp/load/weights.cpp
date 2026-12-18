@@ -39,7 +39,7 @@ int weights(Context& context) {
         std::set<std::string> index_names;
         for_each_index_name(pack_files.index, [&](const std::string& n) { index_names.insert(n); });
         const bool planned =
-            basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, -1, dense_bytes, err) &&
+            basalt::core::NativeDense::plan_bytes(o.native_shards, true, 0, g.n_layers, dense_bytes, err) &&
             basalt::core::NativeHead::plan_bytes(o.native_shards, head_bytes, err) &&
             (o.mtp.empty() || o.spec < 2 ||
              basalt::core::MtpDrafter::plan_bytes(basalt::core::MtpFiles::from(srcs), g, mtp_bytes, err));
@@ -113,7 +113,7 @@ int weights(Context& context) {
 
     basalt::core::NativeDense native_dense;
     {
-        if (!native_dense.load(o.native_shards, wt, err, true)) {
+        if (!native_dense.load(o.native_shards, wt, err, true, 0, g.n_layers)) {
             basalt::log::error("basalt generate", "native dense projections: %s", err.c_str());
             return 1;
         }

@@ -34,6 +34,8 @@
 
 namespace basalt::core {
 
+class LoadPlan;
+
 /// What the loader had to DO for a tensor, decided when the model file is built and written into the index
 /// rather than inferred here.  The four cases are distinguishable in the manifest only by combining
 /// `source_type` with `values_fp16`, and getting that combination wrong yields a plausible tensor.
@@ -138,7 +140,7 @@ public:
     /// `resident == false`, and the other tensors are packed into the compacted arena `pool_bytes` sized.
     /// `report_progress == false` keeps a temporary load out of the startup progress lines.
     bool load(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
-              const std::set<std::string>* skip = nullptr, bool report_progress = true);
+              const std::set<std::string>* skip = nullptr, bool report_progress = true, LoadPlan* into = nullptr);
 
     const WeightRef* find(const std::string& name) const;
     /// Point a row at another device form that stands for the tensor (an 8-bit copy keyed by its own address,

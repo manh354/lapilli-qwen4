@@ -231,7 +231,7 @@ public:
     /// The 8-bit copies of every layer's hyper-connection matrices (and the head's) on the current device, from the
     /// model file's table; called before the expert cache takes the free memory.  False with `err` when a matrix this
     /// device holds has no copy in the table or no VRAM for it.
-    static bool prepare_hc8(const WeightTable& wt, const ModelGeometry& g, std::string& err);
+    static bool prepare_hc8(const WeightTable& wt, const ModelGeometry& g, class LoadPlan& reads, std::string& err);
     /// The CUDA0 bytes the GDN mixer split by key head loads after the expert cache is sized (CUDA0's packed rows and
     /// columns of its key heads), for CUDA0 on dev0 and the peer on dev1; 0 when the split is not taken.
     static int64_t gs_cuda0_bytes(const WeightTable& wt, const ModelGeometry& g, int dev0, int dev1);
@@ -383,6 +383,8 @@ public:
     /// Token t's residual after the last layer, (hc, n_embd) on the device, valid until the next `run`.
     const float* final_R(int t) const;
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
+    /// [5][max_t][n_embd] floats: the DFlash 2 block drafter's taps (layers 19/23/27/31/35), filled by the layer recorder.
+    void set_dflash_taps(float* buf) { dflash_taps_ = buf; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -661,6 +663,7 @@ private:
     void* arena_ = nullptr;
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
+    float* dflash_taps_ = nullptr;                             // [5][max_t][n_embd] or null (see set_dflash_taps)
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch
@@ -750,6 +753,6 @@ private:
 bool hc8_table_has(const std::string& name, int rows, int cols);
 /// Registers the table's copy of `name` on the current device, keyed by the bf16 matrix `w` or, with w == nullptr, by
 /// the copy itself (the key is returned).  nullptr: no such copy, or no VRAM.
-const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols);
+const void* hc8_table_adopt(const std::string& name, const uint16_t* w, int rows, int cols, class LoadPlan* plan = nullptr);
 
 }  // namespace basalt::core

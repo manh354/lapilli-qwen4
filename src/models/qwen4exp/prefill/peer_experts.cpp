@@ -117,7 +117,7 @@ bool Prefill::Run::Chunk::Experts::Group::peer_experts() {
         };
         L.act = [native, tail, down_at](const float* gu, float* h, const PeerShare::Launch& lv, void* stream) {
             const float* sc = native && tail ? grp_scales((uint8_t*) lv.stage + down_at) + 4 * lv.q0 : nullptr;
-            mmq::swiglu(gu, h, lv.rows, 640, !native, stream, sc, lv.bounds, lv.n);
+            mmq::swiglu(gu, h, lv.rows, FF, !native, stream, sc, lv.bounds, lv.n);
         };
     }
     // with the sums, the peer's block of Dm stays unwritten and its sums land in bo (free until the combine)

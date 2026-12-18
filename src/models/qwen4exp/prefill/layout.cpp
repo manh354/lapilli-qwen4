@@ -18,6 +18,7 @@
 #include "basalt/models/qwen4exp/prefill/moe_fused_iq.hpp"
 #include "basalt/prefill/moe_mmq.hpp"
 #include "basalt/prefill/moe_fp4.hpp"
+#include "basalt/kernels/iq_kernels.hpp"
 #include "basalt/core/peer_experts.hpp"
 #include "basalt/models/qwen4exp/prefill/kernels.hpp"
 #include "basalt/log.hpp"
@@ -48,6 +49,22 @@ bool fused_ring() {
         return !lay.fmt.empty();
     }();
     return all;
+}
+
+bool volta_fp16_moe_enabled() {
+    if (volta_fp16_moe_min_tokens() == std::numeric_limits<int64_t>::max()) return false;
+    if (fused_ring()) return false;
+    const auto& lay = basalt::kernels::cpu::expert_layout();
+    if (!lay.native || lay.fmt.empty()) return false;
+    for (const auto& f : lay.fmt) {
+        const int ut = f.up_type < 0 ? f.gu_type : f.up_type;
+        if (f.n_embd != N || f.n_ff != FF || f.n_embd % 256 != 0 || (f.n_embd * f.n_ff) % 256 != 0) return false;
+        if (f.gu_type == GGML_TYPE_NVFP4 || f.d_type == GGML_TYPE_NVFP4) return false;
+        if (!basalt::kernels::iq_supported(f.gu_type) || !basalt::kernels::iq_supported(ut) ||
+            !basalt::kernels::iq_supported(f.d_type))
+            return false;
+    }
+    return true;
 }
 
 // the staging pool of a streamed session: every page of one layer (same sequence in init and bytes_needed)
@@ -100,7 +117,7 @@ uint64_t hc_set_bytes(size_t T) {
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
                        const basalt::kernels::QsaShapes& s) {
     Alloc a; a.count_only = true; bool ok = true;
-    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * 12288, ok); a.take<float>(T * ZV, ok);
+    a.take<float>(T * 512, ok); a.take<float>(T * 512, ok); a.take<float>(T * (size_t) s.n_head * 512, ok); a.take<float>(T * ZV, ok);
     a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
@@ -120,9 +137,9 @@ const MmqPlan& mmq_plan() {
             const int ut = lay.native ? lay.fmt[(size_t) l].up_type : 42;
             // a tile on every GPU for these shapes (gate+up: 1280 rows, or 640 each when their types differ; down: N
             // rows), else the FP16 path
-            if (!mmq::fits(gt, ut == gt ? 1280 : 640) || !mmq::fits(ut, 640) || !mmq::fits(dt, N)) {
+            if (!mmq::fits(gt, ut == gt ? 2 * FF : FF) || !mmq::fits(ut, FF) || !mmq::fits(dt, N)) {
                 // Q6_K experts never take the FP16 path: a build without their MMQ instance refuses the pack
-                if (gt == 14 || dt == 14) {
+                if ((gt == 14 || dt == 14) && !volta_fp16_moe_enabled()) {
                     basalt::log::error("basalt", "prefill: layer %lld has Q6_K experts and no MMQ kernel takes them", (long long) l);
                     std::exit(1);
                 }
@@ -131,8 +148,8 @@ const MmqPlan& mmq_plan() {
             }
             p.layer[(size_t) l] = 1;
             p.any = true;
-            p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, 640, N));
-            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, 640));
+            p.gu_max = std::max(p.gu_max, mmq::gu_slot_bytes(gt, ut, FF, N));
+            p.d_max = std::max(p.d_max, mmq::matrix_bytes(dt, N, FF));
         }
         return p;
     }();
@@ -168,7 +185,7 @@ size_t fp4_x_bytes(size_t rows, int64_t ne) {
            al256((size_t) (ne + 1) * 4);
 }
 size_t fp4_h_bytes(size_t rows) {
-    return al256(fp4::a4_bytes((int64_t) rows, 640, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
+    return al256(fp4::a4_bytes((int64_t) rows, FF, MMQ_GROUP)) + al256(fp4::scale_count((int64_t) rows, MMQ_GROUP) * 4) +
            al256((size_t) 2 * (MMQ_GROUP + 1) * 4);
 }
 // Every layer's experts are NVFP4 on the FP4 path, so a chunk of FP4_MIN_TOKENS or more never runs MMQ.
@@ -194,18 +211,28 @@ size_t group_rows_cap(size_t T) {
 }
 MoeBufs moe_bufs(size_t T, int64_t n_expert, bool fused) {
     if (!fused) {
+        if (!mmq_plan().fallback && volta_fp16_moe_for((int64_t) T)) {
+            // Chunks >= volta_fp16_moe_min_tokens() run expert-local FP16 TC MoE (at most T rows per expert:
+            // X_loc in Xq, GU_loc in GU, H_loc in Hq). Smaller tail chunks run MMQ in the same buffers.
+            const int64_t v_min = volta_fp16_moe_min_tokens();
+            const size_t ts = (size_t) std::min<int64_t>((int64_t) T, std::max<int64_t>(0, v_min - 1));
+            const size_t gu_rows = std::max(ts * K, T);
+            const size_t xq = std::max(ts > 0 ? mmq::q8_bytes((int64_t) (ts * K), N) : (size_t) 0, T * N * sizeof(uint16_t));
+            const size_t hq = std::max(ts > 0 ? mmq::q8_bytes((int64_t) (ts * K), FF) : (size_t) 0, T * FF * sizeof(uint16_t));
+            return {gu_rows * 2 * FF, ts * K * FF, xq, hq};
+        }
         // MMQ's int8 planes are only needed for rows a chunk below FP4_MIN_TOKENS runs; the FP4 planes cover the rest
         const size_t qt = fp4_every_layer() && (int64_t) T >= FP4_MIN_TOKENS ? (size_t) (FP4_MIN_TOKENS - 1) : T;
         const size_t gr = group_rows_cap(T);
-        size_t xq = mmq::q8_bytes((int64_t) (qt * K), N), hq = mmq::q8_bytes((int64_t) (qt * K), 640);
+        size_t xq = mmq::q8_bytes((int64_t) (qt * K), N), hq = mmq::q8_bytes((int64_t) (qt * K), FF);
         if (fp4_pack()) { xq = std::max(xq, fp4_x_bytes(T * K, n_expert)); hq = std::max(hq, fp4_h_bytes(gr)); }
-        return {gr * 1280, gr * 640, xq, hq};
+        return {gr * 2 * FF, gr * FF, xq, hq};
     }
     const size_t ts = (size_t) std::min<int64_t>((int64_t) T, stream_all_min() - 1);   // MMQ's last small chunk
-    return {std::max(ts * K * 1280, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
-            std::max(ts * K * 640, (fused::act_bytes((int64_t) (T * K), 640) + 3) / 4),
+    return {std::max(ts * K * 2 * FF, (fused::group_bytes((int64_t) (T * K), (int) n_expert) + 3) / 4),
+            std::max(ts * K * FF, (fused::act_bytes((int64_t) (T * K), FF) + 3) / 4),
             std::max(mmq::q8_bytes((int64_t) (ts * K), N), fused::act_bytes((int64_t) T, N)),
-            mmq::q8_bytes((int64_t) (ts * K), 640)};
+            mmq::q8_bytes((int64_t) (ts * K), FF)};
 }
 Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert) {
     const size_t rows = (size_t) (T * K), ne = (size_t) n_expert;
@@ -216,7 +243,7 @@ Fp4Ptrs fp4_ptrs(void* xq, void* hq, int64_t T, int64_t n_expert) {
     uint8_t* h = (uint8_t*) hq;
     p.a4h = h;
     const size_t hrows = group_rows_cap((size_t) T);
-    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, 640, MMQ_GROUP)));
+    p.gsh = (float*) (h + al256(fp4::a4_bytes((int64_t) hrows, FF, MMQ_GROUP)));
     p.toh = (int32_t*) ((uint8_t*) p.gsh + al256(fp4::scale_count((int64_t) hrows, MMQ_GROUP) * 4));
     p.rel = p.toh + (MMQ_GROUP + 1);
     return p;
@@ -229,9 +256,9 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert, bool fused) {
     a.take<int32_t>(T * K, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(mb.gu, ok);
-    if (mp.fallback) a.take<uint16_t>(T * K * 640, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * 640, ok);
-    a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
+    if (mp.fallback) a.take<uint16_t>(T * K * FF, ok);
+    a.take<float>(T * K * N, ok); a.take<float>(T * FF, ok);
+    a.take<float>(T * FF, ok); a.take<uint16_t>(T * FF, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any) {
         a.take<uint8_t>(mb.xq, ok);
         a.take<float>(mb.h, ok);
@@ -284,7 +311,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
-        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
+        m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * (size_t) s.n_head * 512, ok);
         m.q = b.take<float>(T * ZV, ok); m.idx_raw = b.take<float>(T * 128, ok); m.q_idx = b.take<float>(T * 512, ok);
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
@@ -297,9 +324,9 @@ bool Prefill::carve(size_t T, void* alloc) {
         const MmqPlan& mp = mmq_plan();
         m.Xs = mp.fallback ? c.take<uint16_t>(T * K * N, ok) : nullptr;
         m.GU = c.take<float>(mb.gu, ok);
-        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * 640, ok) : nullptr;
+        m.Hh = mp.fallback ? c.take<uint16_t>(T * K * FF, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
-        m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
+        m.sgate = c.take<float>(T * FF, ok); m.sup = c.take<float>(T * FF, ok); m.sh_h = c.take<uint16_t>(T * FF, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
             m.Xq = c.take<uint8_t>(mb.xq, ok);
@@ -308,7 +335,14 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(1280 * 2560, ok); m.dq_d[i] = o.take<uint16_t>(2560 * 640, ok); }
+    const bool need_dq = mmq_plan().fallback || volta_fp16_moe_for((int64_t) T);
+    const auto& lay_dq = basalt::kernels::cpu::expert_layout();
+    const size_t dq_gu_elems = lay_dq.native ? (size_t) (2 * FF) * (size_t) N : (size_t) 1280 * 2560;
+    const size_t dq_d_elems = lay_dq.native ? (size_t) N * (size_t) FF : (size_t) 2560 * 640;
+    for (int i = 0; i < DQ; ++i) {
+        m.dq_gu[i] = need_dq ? o.take<uint16_t>(dq_gu_elems, ok) : nullptr;
+        m.dq_d[i] = need_dq ? o.take<uint16_t>(dq_d_elems, ok) : nullptr;
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K, ok);
@@ -390,7 +424,12 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert, fused_layout(T, true)),
                                        hc_set_bytes(T)}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
+    if (mmq_plan().fallback || volta_fp16_moe_for((int64_t) T)) {
+        const auto& lay_dq = basalt::kernels::cpu::expert_layout();
+        const size_t dq_gu_elems = lay_dq.native ? (size_t) (2 * FF) * (size_t) N : (size_t) 1280 * 2560;
+        const size_t dq_d_elems = lay_dq.native ? (size_t) N * (size_t) FF : (size_t) 2560 * 640;
+        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(dq_gu_elems, ok); o.take<uint16_t>(dq_d_elems, ok); }
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K, ok);

@@ -1,5 +1,6 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
+#include "basalt/models/qwen4exp/decode/dflash.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -24,6 +25,16 @@ int prefill(Context& context) {
     auto& auto_lend_pct = *context.auto_lend_pct;
     auto& auto_ceiling = *context.auto_ceiling;
     auto& pool = *context.pool;
+
+    // ---- DFlash 2 block drafter: load its weights now and install the prompt tap ring before the prompt runs
+    if (!context.srcs->dflash.empty()) {
+        auto& df = basalt::core::DflashDrafter::instance();
+        if (!df.load(context.srcs->dflash, &native_head, g.n_embd, *context.n_vocab, err)) {
+            return fatal_start_error(err);
+        }
+        basalt::core::dflash_set_prefill_ring(df.prompt_ring(), df.prompt_cap(), g.n_embd);
+        if (!o.mtp.empty()) o.mtp.clear();
+    }
 
     // ---- the prompt's conditioning positions [0, n_prompt - 1) in batched chunks.  The token loop then starts at the
     // last prompt position, whose prediction is the first generated token.

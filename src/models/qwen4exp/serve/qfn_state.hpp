@@ -233,6 +233,7 @@ private:
     void* pair_snap{};
     int n_stages{};
     bool pipe_on{};
+    bool dflash_on{};   // the pack has a DFlash 2 block drafter (used instead of the MTP)
     basalt::core::PoolMultiFn win_pool_fn{};
     void* win_pool_user{};
     std::vector<basalt::core::SessionState> rviews{};

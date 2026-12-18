@@ -22,7 +22,7 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int S = 128, HK = 16, HV = 48, C = 2 * HK * S + HV * S;
+constexpr int S = 128, HK = 16, HV = 32, C = 2 * HK * S + HV * S;   // Qwen4: 32 value heads, conv channels 8192
 constexpr int CK = 16;     // tokens per chunk
 constexpr int DV = 64;     // value columns per recurrence block
 constexpr int NTH = 256;   // threads of both kernels
@@ -589,7 +589,7 @@ namespace {
 // (tests/models/qwen4exp/prefill/gdn_chunk_parity.cu, "the kernel before"), with q and k normalized in shared memory and
 // plain loads.
 constexpr int SR_VPK = HV / HK;   // value heads per key head
-constexpr int SR_WC = 16, SR_NCB = S / SR_WC, SR_TB = 16;
+constexpr int SR_WC = 8, SR_NCB = S / SR_WC, SR_TB = 16;
 template <class In>
 __global__ void __launch_bounds__(SR_WC * 8) gdn_serial_kernel(float* __restrict__ state, const In* __restrict__ h,
                                                                const float* __restrict__ gate, const float* __restrict__ beta,
@@ -634,9 +634,10 @@ __global__ void __launch_bounds__(SR_WC * 8) gdn_serial_kernel(float* __restrict
             else sg[i][j] = x;
         }
         __syncthreads();
-        // each token's q and k normalized (as gdn_prepare: rsqrt(sum of squares + eps)): warp w takes rows
-        // 8 w .. 8 w + 7 (row r: token r / 2, q if r is even, k otherwise), 4 values per thread
-        for (int r = 8 * warp; r < 8 * warp + 8; ++r) {
+        // each token's q and k normalized (as gdn_prepare: rsqrt(sum of squares + eps)): warps stride over
+        // the 2 * TB rows (row r: token r / 2, q if r is even, k otherwise), 4 values per thread
+        constexpr int NW = NT / 32;
+        for (int r = warp; r < 2 * TB; r += NW) {
             float* x = (r & 1) ? sk[r >> 1] : sq[r >> 1];
             float4 v = reinterpret_cast<const float4*>(x)[lane];
             float ss = 0.0f;
@@ -687,8 +688,9 @@ __global__ void __launch_bounds__(SR_WC * 8) gdn_serial_kernel(float* __restrict
             for (int x = 1; x < 8; x <<= 1)
 #pragma unroll
                 for (int j = 0; j < SR_VPK; ++j) o[j] += __shfl_xor_sync(0xffffffffu, o[j], x);
+            static_assert(SR_VPK == 2, "gdn_serial_kernel assumes HV / HK == 2");
             if (rg < SR_VPK)   // row group j writes value head j's output
-                y[t * HV * S + (qh + rg * HK) * S + col] = (rg == 0 ? o[0] : rg == 1 ? o[1] : o[2]) * rsqrtf((float) S);
+                y[t * HV * S + (qh + rg * HK) * S + col] = (rg == 0 ? o[0] : o[1]) * rsqrtf((float) S);
         }
     }
 #pragma unroll

@@ -1,6 +1,7 @@
 // src/models/qwen4exp/serve/qfn_decode.cpp - Flash-Next's side of the window loop: verify windows, drafts, adaptive rounds.
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "qfn_request.hpp"
+#include "basalt/models/qwen4exp/decode/dflash.hpp"
 #include "../../../program/serve/decode_loop.hpp"
 
 namespace basalt::models::qwen4exp::serve {
@@ -67,6 +68,7 @@ void QfnRequest::decode_state_begin() {
     held.out.assign((size_t) runtime_.S, 0);
     win_b = std::vector<int32_t>((size_t) runtime_.S, 0);
     n_chain = 0;                       // drafts the last chain produced
+    dflash_T = 1;
     full_ema = 0.5;                 // how often windows are accepted whole
     pair_hint = false;                // windows are accepted whole often enough to run the chain on for a guess
     pair_req = runtime_.pipe_on && ppl == nullptr && !relax_on && gguard == nullptr && hist_n == 0 && !in_slot && req_logprobs < 0 &&
@@ -112,6 +114,11 @@ void QfnRequest::decode_stats_begin() {
 
 inline int QfnRequest::draft_window() {
     int T = 1;
+    if (runtime_.dflash_on) {   // the block drafter: the window DraftPolicy chose from its stated chances
+        T = std::max(1, std::min(runtime_.S_mtp, dflash_T));
+        if (held.on) T = held.T;
+        return T;
+    }
         if (held.on) T = held.T;
         else
         while (T < runtime_.S_mtp && basalt::core::draft_keep(dprob.data(), T - 1, cum_adapt.th())) ++T;
@@ -399,10 +406,25 @@ inline void QfnRequest::note_draft_probs(bool from_sfx) {
 template <class After>
 inline bool QfnRequest::draft_next(int T, int a, int e0, int TB, bool from_sfx, bool hold, bool will_draft, After& after_launch) {
     basalt::core::decode_gaps().mark(5);
-    if (!from_sfx && e0 == 0) cum_adapt.observe(dprob.data(), T - 1, a);
-    runtime_.mtp.set_cum_th(cum_adapt.th());
+    if (runtime_.mtp_on && !from_sfx && e0 == 0) cum_adapt.observe(dprob.data(), T - 1, a);
+    if (runtime_.mtp_on) runtime_.mtp.set_cum_th(cum_adapt.th());
     bool drafted = true;
     draft_failed = false;
+    if (runtime_.dflash_on) {
+        // the block drafter: emit & commit (after_launch), then read this window's taps and draft the next block
+        if (will_draft && !hold) {
+            after_launch();
+            const int nd = basalt::core::DflashDrafter::instance().after_window(
+                p, a + 1, outv[(size_t) a], drafts.data(), dprob.data(), (int) (runtime_.S_mtp - 1), runtime_.err);
+            if (nd < 0) {
+                draft_failed = true;
+                drafted = false;
+            } else {
+                dflash_T = runtime_.policy->window(dprob.data(), nd);
+            }
+        }
+        return drafted;
+    }
         if (hold) {
             // the tokens go out; the next window's last stage runs behind this window's commit while its first
             // stage finishes, and the drafter (on the first card) takes this window's rows once that card is
@@ -479,6 +501,18 @@ void QfnRequest::decode_end() {
     copy_live = false;
 }
 
-Flow QfnRequest::decode() { return decode_loop(*this); }
+Flow QfnRequest::decode() {
+    if (runtime_.dflash_on) {
+        // the block drafter's context from the prompt ring: the positions before the first window (fold_p0 rows were read)
+        std::string derr;
+        if (!basalt::core::DflashDrafter::instance().prompt_context(fold_p0, derr)) {
+            basalt::log::error("basalt serve", "%s", derr.c_str());
+            runtime_.err = derr;
+            std::printf("ERR %s\n", derr.c_str());
+            return Flow::error;
+        }
+    }
+    return decode_loop(*this);
+}
 
 }  // namespace basalt::models::qwen4exp::serve

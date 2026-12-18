@@ -1,4 +1,5 @@
 #include "common.hpp"
+#include <cstdlib>
 
 namespace basalt::core {
 
@@ -8,7 +9,9 @@ using namespace mtp_detail;
 // is copied once, by the round.  The host applies the same rule to the same probabilities, so it waits only for
 // the drafts the graph makes; the device side only removes the host round trip between steps.
 bool MtpDrafter::prewarm(std::string& err) {
-    const OnDevice on_device(device_);
+
+    if (std::getenv("MTP_NO_COND") != nullptr) { cond_off_ = true; return true; }   // V100 diag: per-step draft graphs only
+    if (std::getenv("MTP_NOGRAPH") != nullptr) return true;   // V100 diag: no draft graphs at all    const OnDevice on_device(device_);
     const int max_steps = std::min(max_t_ - 1, max_drafts_);
     if (cond_off_ || max_steps < 2) return true;
     const int saved = tier_;

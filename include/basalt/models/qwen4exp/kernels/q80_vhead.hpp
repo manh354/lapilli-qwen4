@@ -1,4 +1,4 @@
-// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2560) held as bit planes, its exact kernels and its
+// include/basalt/models/qwen4exp/kernels/q80_vhead.hpp - a Q8_0 output head (n_in 2048 or 2560) held as bit planes, its exact kernels and its
 // two-stage verify head.
 //
 // The planes: a row keeps its 2720 bytes, laid out as the 80 block scales (fp16), then for every code u = q + 128 its
@@ -19,10 +19,10 @@
 namespace basalt::kernels {
 
 bool q80p_supported(int n_in, int ncols);
-/// Rows [0, n) of a Q8_0 head (2720 bytes each) rewritten as planes, in place.
-void q80p_pack(void* rows, int64_t n, void* stream);
+/// Rows [0, n) of a Q8_0 head (n_in 2048 or 2560) rewritten as planes, in place.
+void q80p_pack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Planes back to Q8_0 rows, in place.
-void q80p_unpack(void* rows, int64_t n, void* stream);
+void q80p_unpack(void* rows, int64_t n, void* stream, int n_in = 2560);
 /// Every row exact: y[j * n_out + r] = row r . column j, the bits of native_mmvq on the Q8_0 rows.
 void q80p_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// One column: y[r] = row rows[r] . x, the same bits; a negative entry reads row 0.
@@ -68,6 +68,6 @@ void q80p_vhead_merge(float* y, int n_out, int first, int ncols, int list_rows, 
 bool q80p_vhead_link_failed(const void* link);
 /// Loads the kernels of the two-stage head and its split on the current device: their first launch must not wait for a
 /// module load behind a kernel that waits for another card.
-void q80p_vhead_prepare();
+void q80p_vhead_prepare(int n_in = 2560);
 
 }  // namespace basalt::kernels

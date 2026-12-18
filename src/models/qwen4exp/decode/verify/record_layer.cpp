@@ -26,6 +26,7 @@
 #include "basalt/models/qwen4exp/kernels/shared_expert.hpp"
 #include "basalt/models/qwen4exp/kernels/verify_kernels.hpp"
 #include "basalt/models/qwen4exp/kernels/dec_moe.hpp"
+#include "basalt/models/qwen4exp/decode/dflash_kernels.hpp"
 #include <algorithm>
 #include <exception>
 #include <string>
@@ -182,6 +183,16 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             gr_read_group(0, pending, v_.inj2_, v_.inj_);
         }
     }
+    if (v_.dflash_taps_ != nullptr) {   // DFlash 2 block drafter: v_.mixed_ is the hidden of the previous layer's output
+        static const int kDflashTapTl[5] = {19, 23, 27, 31, 35};
+        for (int k = 0; k < 5; ++k) {
+            if (l == (int64_t) kDflashTapTl[k] + 1) {
+                float* dst = v_.dflash_taps_ + (size_t) k * (size_t) v_.max_t_ * (size_t) N;
+                basalt::kernels::dflash_copy_f32(dst, v_.mixed_, (int64_t) n * (int64_t) N, cs);
+                break;
+            }
+        }
+    }
     stamp(l, 1);
     if (gs_ring) {
         if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
@@ -283,6 +294,12 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) w_router->data, v_.logits_, NE, N,
                                       NE, n, cs);
             native_router_top10_multi(v_.logits_, v_.ids_, v_.w_, n, cs);
+            stamp(l, 32);   // profile: the router done (GEMV + top 10)
+        } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
+    } else if (T > 1) {   // Qwen4's router (256 experts, 8 picks): one projection + one top-k launch for the window
+        try {
+            PdlScope ps(pdl);   // after the hc read's last kernel
+            if (!moe_route_window(wt, g, l, K, ss.moe, v_.mixed_, v_.logits_, v_.ids_, v_.w_, n, cs, err)) return false;
             stamp(l, 32);   // profile: the router done (GEMV + top 10)
         } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
     } else

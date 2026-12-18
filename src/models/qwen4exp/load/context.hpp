@@ -1,4 +1,5 @@
 #pragma once
+#include "basalt/core/loader.hpp"
 
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "helpers.hpp"
@@ -9,6 +10,9 @@ namespace basalt::models::qwen4exp::generate {
 // This view borrows those resources without changing their construction or destruction order.
 struct Context {
     Options* o = nullptr;
+    basalt::core::LoadPlan* reads = nullptr;   // the start's load plan: newer phases queue their reads here
+    basalt::core::Loader* loader = nullptr;   // the loader prepared for the pass
+    std::vector<std::function<bool(std::string&)>>* after = nullptr;   // deferred finishes (heads), run after the pass
     std::string* ppl_base = nullptr;
     std::string* ppl_out = nullptr;
     std::vector<basalt::program::GpuCard>* chosen_cards = nullptr;
@@ -20,6 +24,7 @@ struct Context {
     bool* split_want = nullptr;
     const int* split_cap = nullptr;
     std::function<void ()> set_stream_all_min;
+    std::function<void ()> set_split_cap;
     std::vector<int64_t>* split_at = nullptr;
     std::vector<int>* split_devs = nullptr;
     bool* split_auto = nullptr;

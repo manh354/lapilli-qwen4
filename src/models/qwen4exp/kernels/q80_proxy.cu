@@ -17,8 +17,7 @@
 namespace basalt::kernels {
 namespace {
 
-constexpr int WARP = 32, BPR = 80;   // a row of n_in 2560: 80 blocks of 32
-constexpr size_t RB = q80p::kRowBytes;
+constexpr int WARP = 32;
 
 struct Q81Block {
     half2 ds;
@@ -32,66 +31,86 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-// ---- the 2-bit copy
-
-constexpr int kProxyIn = 2048;   // the copy's row width
+// ---- the 2-bit copy (parameterized on B = 64 for n_in 2048, B = 80 for n_in 2560)
 
 // The approximate pass over the 2-bit copy, a tile of 32 rows a block (head_proxy.cuh).
+template <int B>
 __global__ void __launch_bounds__(128) proxy_score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
                                                          const px::X81* __restrict__ x, int n_rows,
                                                          const int32_t* __restrict__ map, float2* __restrict__ cand,
                                                          float2* __restrict__ part) {
-    __shared__ px::ScoreShared<kProxyIn> sh;
-    px::score_tile<kProxyIn, true>(sh, (int) blockIdx.x, wq, sc, x, n_rows, map, cand, part);
+    constexpr int N_IN = B * 32;
+    __shared__ px::ScoreShared<N_IN> sh;
+    px::score_tile<N_IN, true>(sh, (int) blockIdx.x, wq, sc, x, n_rows, map, cand, part);
 }
 
 // One thread per 32-weight group: the group's Q8_0 values fitted into the copy (head_proxy.cuh).
+template <int B>
 __global__ void q80_proxy_pack_kernel(const uint8_t* __restrict__ q8, int64_t row0, int64_t n,
                                       uint4* __restrict__ wq, uint16_t* __restrict__ sc,
                                       const int32_t* __restrict__ rows) {
+    constexpr int N_IN = B * 32;
+    constexpr size_t RB = q80p::kRowBytes<B>;
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * BPR) return;
-    const int64_t row = row0 + i / BPR;
-    const int g = (int) (i % BPR);
+    if (i >= n * B) return;
+    const int64_t row = row0 + i / B;
+    const int g = (int) (i % B);
     const int64_t wr = rows != nullptr ? (int64_t) rows[row] : row;
     if (wr < 0) return;
     int8_t q[32];
     float d;
-    q80p::block_codes(q8 + (size_t) wr * RB, g, q, d);
+    q80p::block_codes<B>(q8 + (size_t) wr * RB, g, q, d);
     float w[32];
     for (int l = 0; l < 32; ++l) w[l] = d * (float) q[l];
-    px::pack_group<kProxyIn, true>(w, row, g, wq, sc);
+    px::pack_group<N_IN, true>(w, row, g, wq, sc);
 }
 
 // ---- one row by one warp, in native_mmvq's order
 
 // native_mmvq's one-column Q8_0 kernel runs a row on four warps: thread tid takes blocks kbx = tid / 4, += 32, words
-// kqs = 2 (tid % 4), kqs + 1.  Lane L stands for its threads L, L + 32, L + 64, L + 96 (virtual threads 0..3: three
-// blocks for 0 and 1, two for 2 and 3); their sums are added in the cross-warp order before the same xor tree.  The
-// rows are the head's bit planes (q80p.cuh), read back to the Q8_0 codes.
-constexpr int kNch = 10;
+// kqs = 2 (tid % 4), kqs + 1.  Lane L stands for its threads L, L + 32, L + 64, L + 96 (virtual threads 0..3: two
+// blocks each for B = 64; three for 0 and 1, two for 2 and 3 for B = 80); their sums are added in the cross-warp order
+// before the same xor tree.  The rows are the head's bit planes (q80p.cuh), read back to the Q8_0 codes.
+template <int B>
+constexpr int kNch = B / 8;
+
+template <int B>
 __device__ __forceinline__ int q80_kb(int lane, int c) {
-    constexpr int off[kNch] = {0, 32, 64, 8, 40, 72, 16, 48, 24, 56};
-    return lane / 4 + off[c];
+    if constexpr (B == 64) {
+        constexpr int off[8] = {0, 32, 8, 40, 16, 48, 24, 56};
+        return lane / 4 + off[c];
+    } else {
+        constexpr int off[10] = {0, 32, 64, 8, 40, 72, 16, 48, 24, 56};
+        return lane / 4 + off[c];
+    }
 }
-__device__ __forceinline__ void q80_row_load(const uint8_t* __restrict__ w, int lane, q80p::Quarter (&r)[kNch]) {
+template <int B>
+__device__ __forceinline__ void q80_row_load(const uint8_t* __restrict__ w, int lane, q80p::Quarter (&r)[kNch<B>]) {
 #pragma unroll
-    for (int c = 0; c < kNch; ++c) r[c] = q80p::load_quarter<true>(w, q80_kb(lane, c), lane % 4);
+    for (int c = 0; c < kNch<B>; ++c) r[c] = q80p::load_quarter<B, true>(w, q80_kb<B>(lane, c), lane % 4);
 }
 // xe: per q8_1 block b and word pair p (0..3), {q[2p], q[2p + 1], the block's scale as float}
-__device__ __forceinline__ float q80_row_dot(const q80p::Quarter (&r)[kNch], const int4* __restrict__ xe, int lane) {
-    constexpr int vt[kNch] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
+template <int B>
+__device__ __forceinline__ float q80_row_dot(const q80p::Quarter (&r)[kNch<B>], const int4* __restrict__ xe, int lane) {
     const int p = lane % 4;
     float s[4] = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-    for (int c = 0; c < kNch; ++c) {
-        const int4 e = xe[q80_kb(lane, c) * 4 + p];
+    for (int c = 0; c < kNch<B>; ++c) {
+        const int4 e = xe[q80_kb<B>(lane, c) * 4 + p];
         int v0, v1;
         q80p::codes(r[c].nib, r[c].top, r[c].low, p, v0, v1);
         int sumi = 0;
         sumi = DP4A(v0, e.x, sumi);
         sumi = DP4A(v1, e.y, sumi);
-        s[vt[c]] += r[c].d * __int_as_float(e.z) * float(sumi);
+        int vt_c;
+        if constexpr (B == 64) {
+            constexpr int vt[8] = {0, 0, 1, 1, 2, 2, 3, 3};
+            vt_c = vt[c];
+        } else {
+            constexpr int vt[10] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
+            vt_c = vt[c];
+        }
+        s[vt_c] += r[c].d * __int_as_float(e.z) * float(sumi);
     }
     float t = s[0];
 #pragma unroll
@@ -100,8 +119,9 @@ __device__ __forceinline__ float q80_row_dot(const q80p::Quarter (&r)[kNch], con
 }
 
 // The columns' activations into shared memory: per q8_1 block b and word pair p (0..3) {q[2p], q[2p + 1], scale}.
+template <int B>
 __device__ __forceinline__ void load_xe(const Q81Block* __restrict__ x, int4* __restrict__ xe) {
-    for (int i = threadIdx.x; i < BPR * 4; i += blockDim.x) {
+    for (int i = threadIdx.x; i < B * 4; i += blockDim.x) {
         const Q81Block* blk = x + i / 4;
         const int* q8 = reinterpret_cast<const int*>(blk->qs) + 2 * (i % 4);
         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
@@ -111,29 +131,31 @@ __device__ __forceinline__ void load_xe(const Q81Block* __restrict__ x, int4* __
 
 // One block: the rows near the best approximate score are scored exactly (a warp per row, two rows in flight), the
 // exact best is the pick.  `by_map`: w is the whole head and row r is w's row map[r].
+template <int B>
 __global__ void __launch_bounds__(512) q80_proxy_final_kernel(const uint8_t* __restrict__ w,
                                                               const Q81Block* __restrict__ x, int n_tiles,
                                                               const int32_t* __restrict__ map,
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
                                                               float* __restrict__ out_prob, int by_map) {
-    __shared__ __align__(16) int4 xe[BPR * 4];
+    constexpr size_t RB = q80p::kRowBytes<B>;
+    __shared__ __align__(16) int4 xe[B * 4];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     pdl_wait();
     if (tid == 0) f.cnt = 0;
-    load_xe(x, xe);
+    load_xe<B>(x, xe);
     const int n = px::collect<true, true>(f, n_tiles, map, cand, out_id, out_prob);
     if (n == 0) return;
     auto row_of = [&](int c) { const int r = f.list[c]; return w + (size_t) (by_map ? __ldg(map + r) : r) * RB; };
-    q80p::Quarter cur[kNch], nxt[kNch];
-    if (warp < n) q80_row_load(row_of(warp), lane, cur);
+    q80p::Quarter cur[kNch<B>], nxt[kNch<B>];
+    if (warp < n) q80_row_load<B>(row_of(warp), lane, cur);
     for (int c = warp; c < n; c += 16) {
-        if (c + 16 < n) q80_row_load(row_of(c + 16), lane, nxt);
-        const float y = q80_row_dot(cur, xe, lane);
+        if (c + 16 < n) q80_row_load<B>(row_of(c + 16), lane, nxt);
+        const float y = q80_row_dot<B>(cur, xe, lane);
         if (lane == 0) f.ex[c] = y;
 #pragma unroll
-        for (int k = 0; k < kNch; ++k) cur[k] = nxt[k];
+        for (int k = 0; k < kNch<B>; ++k) cur[k] = nxt[k];
     }
     __syncthreads();
     if (warp != 0) return;
@@ -144,20 +166,22 @@ __global__ void __launch_bounds__(512) q80_proxy_final_kernel(const uint8_t* __r
 
 // A warp per row (the rescoring's arithmetic), row r read from head row rows[r]; a negative entry reads row 0.
 constexpr int kRowWarps = 8;
+template <int B>
 __global__ void __launch_bounds__(kRowWarps * WARP) q80_rows_kernel(const uint8_t* __restrict__ w,
                                                                      const int32_t* __restrict__ rows,
                                                                      const Q81Block* __restrict__ x,
                                                                      float* __restrict__ y, int n_out) {
-    __shared__ __align__(16) int4 xe[BPR * 4];
+    constexpr size_t RB = q80p::kRowBytes<B>;
+    __shared__ __align__(16) int4 xe[B * 4];
     const int lane = threadIdx.x & 31, r = (int) blockIdx.x * kRowWarps + (int) (threadIdx.x >> 5);
     pdl_wait();
-    load_xe(x, xe);
+    load_xe<B>(x, xe);
     __syncthreads();
     if (r >= n_out) return;
     const int32_t id = rows[r];
-    q80p::Quarter cur[kNch];
-    q80_row_load(w + (size_t) (id < 0 ? 0 : id) * RB, lane, cur);
-    const float v = q80_row_dot(cur, xe, lane);
+    q80p::Quarter cur[kNch<B>];
+    q80_row_load<B>(w + (size_t) (id < 0 ? 0 : id) * RB, lane, cur);
+    const float v = q80_row_dot<B>(cur, xe, lane);
     if (lane == 0) y[r] = v;
 }
 
@@ -169,43 +193,76 @@ void check(const char* what) {
     }
 }
 
+template <int B>
+void launch_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, cudaStream_t s,
+                 const int32_t* rows) {
+    const int64_t total = n * B;
+    q80_proxy_pack_kernel<B><<<(unsigned) ((total + 127) / 128), 128, 0, s>>>(
+        (const uint8_t*) q80_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, B * 32), rows);
+}
+
+template <int B>
+void launch_top1(const void* proxy, const void* q80_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
+                 const int32_t* map, int* out_id, float* out_prob, void* scratch, cudaStream_t s, bool rows_by_map) {
+    const int tiles = (int) px::tiles(n_rows);
+    const uint4* wq = (const uint4*) proxy;
+    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, B * 32);
+    float2* cand = (float2*) scratch;
+    float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
+    launch_pdl(proxy_score_kernel<B>, dim3((unsigned) tiles), dim3(128), 0, s, wq, sc,
+               (const px::X81*) x_q8_1, n_rows, map, cand, part);
+    launch_pdl(q80_proxy_final_kernel<B>, dim3(1), dim3(512), 0, s, (const uint8_t*) q80_rows,
+               (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
+               rows_by_map ? 1 : 0);
+}
+
 }  // namespace
 
+size_t q80_proxy_bytes(int64_t n_cap, int n_in) {
+    return px::bytes(n_cap, n_in == 2048 ? 2048 : 2560);
+}
+
 void q80_proxy_pack(const void* q80_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
-                    const int32_t* rows) {
+                    const int32_t* rows, int n_in) {
     if (n <= 0) return;
-    const int64_t total = n * BPR;
-    q80_proxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
-        (const uint8_t*) q80_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, kProxyIn), rows);
+    if (n_in == 2048) launch_pack<64>(q80_rows, row0, n, proxy, n_cap, (cudaStream_t) stream, rows);
+    else if (n_in == 2560) launch_pack<80>(q80_rows, row0, n, proxy, n_cap, (cudaStream_t) stream, rows);
+    else {
+        basalt::log::error("basalt", "q80_proxy_pack: unsupported n_in %d", n_in);
+        std::exit(1);
+    }
     check("q80_proxy_pack");
 }
 
 bool q80_proxy_top1(const void* proxy, const void* q80_rows, const void* x_q8_1, int n_rows, int64_t n_cap,
-                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map) {
-    if (n_rows <= 0 || n_rows > n_cap || !proxy || !q80_rows || !x_q8_1 || !map || !out_id || !out_prob || !scratch)
+                    const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream, bool rows_by_map,
+                    int n_in) {
+    if ((n_in != 2048 && n_in != 2560) || n_rows <= 0 || n_rows > n_cap || !proxy || !q80_rows || !x_q8_1 || !map ||
+        !out_id || !out_prob || !scratch)
         return false;
-    const int tiles = (int) px::tiles(n_rows);
-    const uint4* wq = (const uint4*) proxy;
-    const uint32_t* sc = (const uint32_t*) px::scales(const_cast<void*>(proxy), n_cap, kProxyIn);
-    float2* cand = (float2*) scratch;
-    float2* part = cand + (size_t) px::tiles(n_cap) * px::kPer;
-    launch_pdl(proxy_score_kernel, dim3((unsigned) tiles), dim3(128), 0, (cudaStream_t) stream, wq, sc,
-               (const px::X81*) x_q8_1, n_rows, map, cand, part);
-    launch_pdl(q80_proxy_final_kernel, dim3(1), dim3(512), 0, (cudaStream_t) stream, (const uint8_t*) q80_rows,
-               (const Q81Block*) x_q8_1, tiles, map, (const float2*) cand, (const float2*) part, out_id, out_prob,
-               rows_by_map ? 1 : 0);
+    if (n_in == 2048)
+        launch_top1<64>(proxy, q80_rows, x_q8_1, n_rows, n_cap, map, out_id, out_prob, scratch, (cudaStream_t) stream,
+                        rows_by_map);
+    else
+        launch_top1<80>(proxy, q80_rows, x_q8_1, n_rows, n_cap, map, out_id, out_prob, scratch, (cudaStream_t) stream,
+                        rows_by_map);
     check("q80_proxy_top1");
     return true;
 }
 
 void q80_mmvq_rows(const void* weights, const int32_t* rows, const void* x_q8_1, float* y, int n_in, int n_out,
                    void* stream) {
-    if (n_in != BPR * 32 || n_out <= 0 || !weights || !rows || !x_q8_1 || !y) {
+    if ((n_in != 2048 && n_in != 2560) || n_out <= 0 || !weights || !rows || !x_q8_1 || !y) {
         basalt::log::error("basalt", "q80_mmvq_rows: unsupported shape (n_in %d, n_out %d)", n_in, n_out);
         std::exit(1);
     }
-    launch_pdl(q80_rows_kernel, dim3((unsigned) ((n_out + kRowWarps - 1) / kRowWarps)), dim3(kRowWarps * WARP), 0,
-               (cudaStream_t) stream, (const uint8_t*) weights, rows, (const Q81Block*) x_q8_1, y, n_out);
+    const dim3 grid((unsigned) ((n_out + kRowWarps - 1) / kRowWarps)), block(kRowWarps * WARP);
+    if (n_in == 2048)
+        launch_pdl(q80_rows_kernel<64>, grid, block, 0, (cudaStream_t) stream, (const uint8_t*) weights, rows,
+                   (const Q81Block*) x_q8_1, y, n_out);
+    else
+        launch_pdl(q80_rows_kernel<80>, grid, block, 0, (cudaStream_t) stream, (const uint8_t*) weights, rows,
+                   (const Q81Block*) x_q8_1, y, n_out);
     check("q80_mmvq_rows");
 }
 

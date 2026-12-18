@@ -181,7 +181,7 @@ bool Gemm::f16_images(int64_t w_elems, int64_t x_elems) {
         if (cudaMalloc(&xh_, (size_t) x_elems * 2) != cudaSuccess) { cudaGetLastError(); xh_ = nullptr; f16_failed_ = true; }
         else xh_elems_ = x_elems;
     }
-    if (f16_failed_) basalt::log::warn("basalt", "prefill gemm: no room for the FP16 images (Volta): the BF16 products stay on SIMT");
+    if (f16_failed_) { size_t fb=0,tb=0; cudaMemGetInfo(&fb,&tb); basalt::log::warn("basalt", "prefill gemm: no room for the FP16 images (Volta): the BF16 products stay on SIMT [f16 images sizes: w=%lld x=%lld elems, wh_elems=%lld xh_elems=%lld, free=%zu MiB total=%zu MiB]", (long long) w_elems, (long long) x_elems, (long long) wh_elems_, (long long) xh_elems_, fb>>20, tb>>20); }
     return !f16_failed_;
 }
 
