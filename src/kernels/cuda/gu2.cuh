@@ -417,6 +417,68 @@ __device__ __forceinline__ void pair_gu(const uint8_t* blob, int row, int e0, in
     pair<TG, KC>(blob, row, e0, e1, ent_tok, xq, L, gate, up, grid, lane);
 }
 
+
+// One row a warp (rows1): the Fmt2 decode and the per-lane call order of rows2's row A (lane sums k = lane,
+// lane + 32, ... in order, then warp_sum), so every output is bit-identical to rows2 / native_gu_multi_kernel.
+// Only one decoded weight row is live; activation rows are addressed by 32-bit token offsets.  KC = 64 only
+// (2048-value rows); the loop over it is not unrolled so ptxas does not hoist a second iteration's loads.
+template<int TY, int NC, int KC>
+__device__ __forceinline__ void rows1(const uint8_t* row, int r, int e, int n, const int32_t* __restrict__ ent_tok,
+                                      const block_q8_1* __restrict__ xq, float* __restrict__ dst, int n_ff,
+                                      const uint32_t* grid, int lane) {
+    using F = Fmt2<TY>;
+    static_assert(KC == 64, "rows1: 2048-value rows only");
+    int xoff[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) xoff[c] = ent_tok[e + min(c, n - 1)] * KC;
+    float s[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+#pragma unroll 1
+    for (int it = 0; it < KC / 32; ++it) {
+        const int k = lane + 32 * it;
+        const typename F::W w = F::load(row, k, grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                float d, f;
+                F::apply(w, xq + xoff[c] + k, d, f);
+                s[c] = __fmaf_rn(d, f, s[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c < n) {
+            s[c] = warp_sum(s[c]);
+            if (lane == c) dst[(size_t) (e + c) * n_ff + r] = s[c];
+        }
+    }
+}
+
+template<int TY, int KC = 64>
+__device__ __forceinline__ void pair1(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
+                                      const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                      float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const int n_ff = (int) L.n_ff, rb = (int) (is_up ? L.up_row : L.gu_row);
+    const uint8_t* wr = blob + (is_up ? L.up_off : 0) + (size_t) r * rb;
+    float* dst = is_up ? up : gate;
+    for (int e = e0; e < e1;) {
+        const int n = e1 - e;
+        if (n == 1) {
+            rows1<TY, 1, KC>(wr, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
+            e += 1;
+        } else if (n == 2) {
+            rows1<TY, 2, KC>(wr, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
+            e += 2;
+        } else {
+            rows1<TY, 3, KC>(wr, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
+            e += 3;
+        }
+    }
+}
 }  // namespace gu2
 
 template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22;
@@ -452,6 +514,48 @@ native_gu2_kernel(const unsigned long long* __restrict__ grp_ptr,
     for (int g = blockIdx.y; g < ng; g += gridDim.y)
         gu2::pair_gu<TG, TU, KC>((const uint8_t*) grp_ptr[g], row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate,
                                  up, s_grid, lane);
+}
+
+// 1-row-per-warp gate/up kernel over the Fmt2 formats (rows1): half the decoded-weight state of native_gu2_kernel
+// (one W live instead of wa + wb) and the same arithmetic order => bit-identical outputs, lower registers.
+constexpr int GU1_ROWS = 8;
+template<int TG, int TU = TG, int KC = 64, int MINB = 4>
+__global__ void __launch_bounds__(256, MINB)
+native_gu1_kernel(const unsigned long long* __restrict__ grp_ptr,
+                  const int32_t* __restrict__ grp_start,
+                  const int32_t* __restrict__ n_groups,
+                  const int32_t* __restrict__ ent_tok,
+                  const block_q8_1* __restrict__ xq,
+                  NativeExpertLayout L,
+                  float* __restrict__ gate,
+                  float* __restrict__ up) {
+    basalt::kernels::pdl_launch_dependents();
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, threadIdx.x);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * GU1_ROWS + warp;
+    if (row >= 2 * L.n_ff) return;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        if constexpr (TG != TU) {
+            if (row >= L.n_ff) {
+                gu2::pair1<TU, KC>(blob, row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate, up,
+                                   gu2::table_grid<TU>(), lane);
+                continue;
+            }
+        }
+        gu2::pair1<TG, KC>(blob, row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate, up, s_grid, lane);
+    }
+}
+
+inline bool gu1_requested() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_GU1");
+        return e != nullptr && e[0] == '1';
+    }();
+    return on;
 }
 
 // whether native_gu2_kernel<.., KC> takes L's gate/up rows: KC calls a row (32 KC values), an even n_ff, 4-byte
