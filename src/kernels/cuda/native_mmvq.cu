@@ -1529,7 +1529,11 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return;
     }
     if constexpr (std::is_same_v<F, Q80Traits>) {
-        if (launch_q8_0_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+        // smem-staged columns pay at T >= 4; at T = 2..3 the direct warp-per-row Q80Traits kernel (weights read once
+        // across the columns) is the faster path, so the staged launch is gated to the wider windows.
+        if constexpr (NCOLS >= 4) {
+            if (launch_q8_0_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+        }
     }
     if constexpr (std::is_same_v<F, Q6KTraits>) {
         if (launch_q6_k_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;

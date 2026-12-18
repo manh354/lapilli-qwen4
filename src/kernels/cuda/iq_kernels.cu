@@ -1362,7 +1362,7 @@ template<int TD> inline constexpr bool kDown40 = TD == 20 || TD == 40 || TD == 7
 __host__ __device__ constexpr bool kDown40Type(int t) { return t == 20 || t == 40 || t == 7 || t == 6; }
 __host__ __device__ constexpr int down_multi_rows(int d_type, int64_t n_ff) {
     if (n_ff == 640) return kDown40Type(d_type) ? 32 : (d_type == 42 ? 16 : 8);
-    if (n_ff == 512) return (d_type == 23 || kDown40Type(d_type)) ? 32 : (d_type == 13 || d_type == 12) ? 16 : 8;
+    if (n_ff == 512) return (d_type == 23 || d_type == 21 || d_type == 18 || kDown40Type(d_type)) ? 32 : (d_type == 13 || d_type == 12) ? 16 : 8;
     return 8;
 }
 
@@ -2504,7 +2504,7 @@ __global__ void __launch_bounds__(256, MINB) native_down_multi_kernel(const unsi
             }
             return;
         }
-    } else if constexpr (TD == 23) {
+    } else if constexpr (TD == 23 || TD == 21 || TD == 18) {
         if (hb == 16) {
             const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
             const int t = threadIdx.x & 7;

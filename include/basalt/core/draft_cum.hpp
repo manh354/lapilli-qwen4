@@ -45,7 +45,12 @@ inline float draft_cum_scale() {
     const float t = (draft_cum_cpu_mb() - kLoMb) / (kHiMb - kLoMb);
     return 1.0f + (kMax - 1.0f) * (t < 0.0f ? 0.0f : t > 1.0f ? 1.0f : t);
 }
-inline float draft_cum_base() { return kDraftCumBase0 * draft_cum_scale(); }
+inline float draft_cum_base() {
+    // With the experts resident there is no CPU pool to pay for an extra verified token: the base falls to 0.25,
+    // so a first draft is kept down to p0 >= 0.30 (its acceptance bin is 0.26) instead of p0 >= 0.50.
+    const float base = draft_cum_cpu_mb() <= 0.0f ? 0.25f : kDraftCumBase0;
+    return base * draft_cum_scale();
+}
 
 /// Per-request threshold.  The threshold falls from the base toward kLo as the
 /// request's drafts are accepted more often than the bin table predicts: when they run well, longer windows pay.  The
@@ -68,7 +73,7 @@ struct DraftCumAdapt {
     /// A window in which `e` drafts were expected accepted and `acc` were.
     void observe_expected(double e, int acc) {
         constexpr double kDecay = 0.97, kRlo = 0.9, kRhi = 1.1;
-        const float kLo = 0.25f * draft_cum_scale();
+        const float kLo = (draft_cum_cpu_mb() <= 0.0f ? 0.18f : 0.25f) * draft_cum_scale();
         obs = obs * kDecay + (double) acc;
         exp = exp * kDecay + e;
         if (exp < 0.5) return;

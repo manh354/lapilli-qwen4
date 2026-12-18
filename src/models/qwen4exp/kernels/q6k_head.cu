@@ -282,6 +282,8 @@ void launch_nc(const void* w, const void* x, float* y, int n_out, cudaStream_t s
 // ---- the 2-bit copy and the two-stage argmax (head_proxy.cuh)
 
 constexpr int kProxyIn = 2048;   // the copy's row width
+constexpr int PXBLK = kProxyIn / Q8K;   // 64: q8_1 blocks per column of the proxy's exact pass (n_in 2048)
+constexpr int PBPR = kProxyIn / QK;     // 8: Q6_K blocks per row of the proxy's exact pass (n_in 2048)
 
 // The approximate pass over the 2-bit copy, a tile of 32 rows a block (head_proxy.cuh).
 __global__ void __launch_bounds__(128) proxy_score_kernel(const uint4* __restrict__ wq, const uint32_t* __restrict__ sc,
@@ -292,13 +294,22 @@ __global__ void __launch_bounds__(128) proxy_score_kernel(const uint4* __restric
     px::score_tile<kProxyIn, true>(sh, (int) blockIdx.x, wq, sc, x, n_rows, map, cand, part);
 }
 
-// One row's logit by one warp, in q6k_rows' order (the same bits as its one-column result).
+// One row's logit by one warp, in q6k_rows' order (the same bits as its one-column result).  BP: Q6_K blocks per row
+// (10 for the 2560-wide head, 8 for the 2048-wide proxy copy): virtual thread v takes blocks v, v + 4, ...
+template <int BP>
 __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, const int2* __restrict__ x, int lane) {
-    constexpr int kb[BPR] = {0, 4, 8, 1, 5, 9, 2, 6, 3, 7};
-    constexpr int vt[BPR] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
     float p[VT] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if constexpr (BP == 8) {
+        constexpr int kb[8] = {0, 4, 1, 5, 2, 6, 3, 7};
+        constexpr int vt[8] = {0, 0, 1, 1, 2, 2, 3, 3};
 #pragma unroll
-    for (int c = 0; c < BPR; ++c) p[vt[c]] += q6_apply(q6_load(w + kb[c], lane), x, kb[c] * (QK / Q8K), lane);
+        for (int c = 0; c < 8; ++c) p[vt[c]] += q6_apply(q6_load(w + kb[c], lane), x, kb[c] * (QK / Q8K), lane);
+    } else {
+        constexpr int kb[10] = {0, 4, 8, 1, 5, 9, 2, 6, 3, 7};
+        constexpr int vt[10] = {0, 0, 0, 1, 1, 1, 2, 2, 3, 3};
+#pragma unroll
+        for (int c = 0; c < 10; ++c) p[vt[c]] += q6_apply(q6_load(w + kb[c], lane), x, kb[c] * (QK / Q8K), lane);
+    }
     float t = p[0];
 #pragma unroll
     for (int v = 1; v < VT; ++v) t += p[v];
@@ -310,11 +321,11 @@ __device__ __forceinline__ float q6k_row_one(const Q6KBlock* __restrict__ w, con
 __global__ void q6k_proxy_pack_kernel(const Q6KBlock* __restrict__ q6, int64_t row0, int64_t n,
                                       uint4* __restrict__ wq, uint16_t* __restrict__ sc, const int32_t* __restrict__ rows) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n * 80) return;
-    const int64_t row = row0 + i / 80;
-    const int g = (int) (i % 80);
+    if (i >= n * PXBLK) return;
+    const int64_t row = row0 + i / PXBLK;
+    const int g = (int) (i % PXBLK);
     const int64_t wr = rows != nullptr ? (int64_t) rows[row] : row;
-    const Q6KBlock* b = q6 + (size_t) wr * BPR + g / 8;
+    const Q6KBlock* b = q6 + (size_t) wr * PBPR + g / 8;
     const float d = __half2float(b->d);
     float w[32];
     for (int l = 0; l < 32; ++l) {
@@ -335,12 +346,12 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
                                                               const float2* __restrict__ cand,
                                                               const float2* __restrict__ part, int* __restrict__ out_id,
                                                               float* __restrict__ out_prob, int by_map) {
-    __shared__ __align__(16) int2 xe[XBLK * 8];
+    __shared__ __align__(16) int2 xe[PXBLK * 8];
     __shared__ px::Final f;
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     pdl_wait();
     if (tid == 0) f.cnt = 0;
-    for (int i = tid; i < XBLK * 8; i += blockDim.x) {
+    for (int i = tid; i < PXBLK * 8; i += blockDim.x) {
         const int b = i / 8, pos = i % 8;
         const Q81Block* blk = x + b;
         const unsigned dsb = __ldg(reinterpret_cast<const unsigned*>(&blk->ds));
@@ -351,7 +362,7 @@ __global__ void __launch_bounds__(512) q6k_proxy_final_kernel(const Q6KBlock* __
     if (n == 0) return;
     for (int c = warp; c < n; c += 16) {
         const int r = f.list[c];
-        const float y = q6k_row_one(w + (size_t) (by_map ? __ldg(map + r) : r) * BPR, xe, lane);
+        const float y = q6k_row_one<PBPR>(w + (size_t) (by_map ? __ldg(map + r) : r) * PBPR, xe, lane);
         if (lane == 0) f.ex[c] = y;
     }
     __syncthreads();
@@ -633,7 +644,7 @@ __global__ void __launch_bounds__(VRESCORE) q6k_vrescore_kernel(const Q6KBlock* 
             for (unsigned c = (unsigned) warp; c < n; c += VRESCORE / 32) {
                 const uint32_t e = list[c];
                 const int row = (int) (e & 0x3ffffu), cc = (int) (e >> 18);
-                const float v = q6k_row_one(w + (size_t) row * BPR, xv + (size_t) cc * XBLK * 8, lane);
+                const float v = q6k_row_one<BPR>(w + (size_t) row * BPR, xv + (size_t) cc * XBLK * 8, lane);
                 if (lane == 0) y[(size_t) cc * n_out + row] = v;
             }
             __syncthreads();
@@ -730,7 +741,7 @@ void q6k_head_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, 
 void q6k_proxy_pack(const void* q6k_rows, int64_t row0, int64_t n, void* proxy, int64_t n_cap, void* stream,
                     const int32_t* rows) {
     if (n <= 0) return;
-    const int64_t total = n * 80;
+    const int64_t total = n * PXBLK;
     q6k_proxy_pack_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
         (const Q6KBlock*) q6k_rows, row0, n, (uint4*) proxy, px::scales(proxy, n_cap, kProxyIn), rows);
     const cudaError_t e = cudaGetLastError();
