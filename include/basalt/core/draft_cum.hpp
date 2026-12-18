@@ -11,6 +11,7 @@
 #include "basalt/core/diag.hpp"
 
 #include <cmath>
+#include <cstdlib>
 
 #if defined(__CUDACC__)
 #define DRAFT_CUM_HD __host__ __device__
@@ -48,7 +49,12 @@ inline float draft_cum_scale() {
 inline float draft_cum_base() {
     // With the experts resident there is no CPU pool to pay for an extra verified token: the base falls to 0.25,
     // so a first draft is kept down to p0 >= 0.30 (its acceptance bin is 0.26) instead of p0 >= 0.50.
-    const float base = draft_cum_cpu_mb() <= 0.0f ? 0.25f : kDraftCumBase0;
+    float base = draft_cum_cpu_mb() <= 0.0f ? 0.25f : kDraftCumBase0;
+    if (draft_cum_cpu_mb() <= 0.0f)
+        if (const char* e = std::getenv("BASALT_DRAFT_BASE")) {
+            const float v = (float) std::atof(e);
+            if (v > 0.0f) base = v;
+        }
     return base * draft_cum_scale();
 }
 
@@ -73,7 +79,13 @@ struct DraftCumAdapt {
     /// A window in which `e` drafts were expected accepted and `acc` were.
     void observe_expected(double e, int acc) {
         constexpr double kDecay = 0.97, kRlo = 0.9, kRhi = 1.1;
-        const float kLo = (draft_cum_cpu_mb() <= 0.0f ? 0.18f : 0.25f) * draft_cum_scale();
+        float klo0 = draft_cum_cpu_mb() <= 0.0f ? 0.18f : 0.25f;
+        if (draft_cum_cpu_mb() <= 0.0f)
+            if (const char* e = std::getenv("BASALT_DRAFT_LO")) {
+                const float v = (float) std::atof(e);
+                if (v > 0.0f) klo0 = v;
+            }
+        const float kLo = klo0 * draft_cum_scale();
         obs = obs * kDecay + (double) acc;
         exp = exp * kDecay + e;
         if (exp < 0.5) return;

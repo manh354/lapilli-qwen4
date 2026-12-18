@@ -51,10 +51,6 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     const float2* inputs2 = reinterpret_cast<const float2*>(x);
     __shared__ float partials[32];
-    if constexpr (BLOCK_SIZE > 32) {
-        if (t < 32) partials[t] = 0.0f;
-        __syncthreads();
-    }
     float acc = 0.0f;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
         const uint32_t weight = weights2[pair];
@@ -68,7 +64,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
         // All lanes have the same reduced value; one store avoids a same-value shared-memory race.
         if ((t & 31) == 0) partials[t / 32] = acc;
         __syncthreads();
-        if (t < 32) acc = mmvf_warp_sum(partials[t]);
+        if (t < 32) acc = mmvf_warp_sum(t < (BLOCK_SIZE / 32) ? partials[t] : 0.0f);
     }
     if (t == 0) y[blockIdx.x] = acc;
 }
@@ -84,12 +80,6 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
     __shared__ float partials[NT][32];
-    if constexpr (BLOCK_SIZE > 32) {
-        if (t < 32)
-#pragma unroll
-            for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
-        __syncthreads();
-    }
     float acc[NT];
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
@@ -114,7 +104,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
         __syncthreads();
         if (t < 32)
 #pragma unroll
-            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(partials[k][t]);
+            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(t < (BLOCK_SIZE / 32) ? partials[k][t] : 0.0f);
     }
     if (t == 0)
 #pragma unroll
@@ -149,10 +139,6 @@ __global__ void bf16_f32_mmvf_it_kernel(const float* __restrict__ x, const uint1
 #pragma unroll
     for (int i = 0; i < IT; ++i) wv[i] = weights2[t + i * BLOCK_SIZE];
     __shared__ float partials[32];
-    if constexpr (BLOCK_SIZE > 32) {
-        if (t < 32) partials[t] = 0.0f;
-        __syncthreads();
-    }
     float acc = 0.0f;
 #pragma unroll
     for (int i = 0; i < IT; ++i) {
@@ -164,7 +150,7 @@ __global__ void bf16_f32_mmvf_it_kernel(const float* __restrict__ x, const uint1
     if constexpr (BLOCK_SIZE > 32) {
         if ((t & 31) == 0) partials[t / 32] = acc;
         __syncthreads();
-        if (t < 32) acc = mmvf_warp_sum(partials[t]);
+        if (t < 32) acc = mmvf_warp_sum(t < (BLOCK_SIZE / 32) ? partials[t] : 0.0f);
     }
     if (t == 0) y[blockIdx.x] = acc;
 }
@@ -179,12 +165,6 @@ __global__ void bf16_f32_mmvf_multi_it_kernel(const float* __restrict__ x, int64
 #pragma unroll
     for (int i = 0; i < IT; ++i) wv[i] = weights2[t + i * BLOCK_SIZE];
     __shared__ float partials[NT][32];
-    if constexpr (BLOCK_SIZE > 32) {
-        if (t < 32)
-#pragma unroll
-            for (int k = 0; k < NT; ++k) partials[k][t] = 0.0f;
-        __syncthreads();
-    }
     float acc[NT];
 #pragma unroll
     for (int k = 0; k < NT; ++k) acc[k] = 0.0f;
@@ -210,7 +190,7 @@ __global__ void bf16_f32_mmvf_multi_it_kernel(const float* __restrict__ x, int64
         __syncthreads();
         if (t < 32)
 #pragma unroll
-            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(partials[k][t]);
+            for (int k = 0; k < NT; ++k) acc[k] = mmvf_warp_sum(t < (BLOCK_SIZE / 32) ? partials[k][t] : 0.0f);
     }
     if (t == 0)
 #pragma unroll

@@ -395,7 +395,7 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
             e += 3;
         } else {
             // 5120-value rows and 2048-value IQ4_XS three entries at a time: the decode then fits kGu2MinBlocks' registers
-            constexpr int kNC = (KC == 160 || KC == 64) ? ((KC == 64 && (TY == 18 || TY == 21 || TY == 22)) ? 2 : 3) : 6;
+            constexpr int kNC = (KC == 160 || KC == 64) ? 3 : 6;
             const int m = min(n, kNC);
             rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
             e += m;
