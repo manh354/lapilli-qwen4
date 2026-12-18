@@ -395,7 +395,7 @@ __device__ __forceinline__ void pair(const uint8_t* blob, int row, int e0, int e
             e += 3;
         } else {
             // 5120-value rows and 2048-value IQ4_XS three entries at a time: the decode then fits kGu2MinBlocks' registers
-            constexpr int kNC = (KC == 160 || (KC == 64 && TY == 23)) ? 3 : 6;
+            constexpr int kNC = (KC == 160 || (KC == 64 && (TY == 23 || TY == 18))) ? 3 : 6;
             const int m = min(n, kNC);
             rows2<TY, kNC, KC>(wr, rb, r, e, m, ent_tok, xq, dst, n_ff, grid, lane);
             e += m;
@@ -426,7 +426,7 @@ constexpr int GU2_ROWS = 16;   // rows per block: two a warp
 // three blocks an SM at 5120-value rows (where a format's decode fits the 80 registers that leaves; IQ2_S's and
 // IQ3_S's would spill) and at 2048-value IQ4_XS; the 2560-value rows as they were
 template<int TG, int KC> inline constexpr int kGu2MinBlocks =
-    ((KC == 160 && TG != 21 && TG != 22) || (KC == 64 && TG == 23)) ? 3 : 1;
+    ((KC == 160 && TG != 21 && TG != 22) || (KC == 64 && (TG == 23 || TG == 18))) ? 3 : 1;
 
 // native_gu_multi_kernel's rows, GU2_ROWS a block; the same group stride.  TU: the up rows' type; KC: calls a row.
 template<int TG, int TU = TG, int KC = 80>

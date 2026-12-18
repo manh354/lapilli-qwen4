@@ -173,9 +173,69 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     }
 }
 
-
-
-
+// One warp per token, registers only: 256 experts (8 values a lane) with k == 8.  The same arithmetic as
+// router_top10_kernel: FP64 exponentials and sums in ascending expert order, ties by the lower expert index, and the
+// clamped renormalisation in FP64; every reduction is a warp shuffle instead of the block barriers.
+__global__ void __launch_bounds__(32) router_256_kernel(const float* __restrict__ logits, int k, int* __restrict__ ids,
+                                                         float* __restrict__ weights) {
+    const int lane = threadIdx.x;
+    const float* l = logits + (size_t) blockIdx.x * 256;
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = l[lane + 32 * i];
+    float mx = x[0];
+#pragma unroll
+    for (int i = 1; i < 8; ++i) mx = fmaxf(mx, x[i]);
+#pragma unroll
+    for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 32));
+    __shared__ double s_ex[256];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) s_ex[lane + 32 * i] = exp((double) x[i] - (double) mx);
+    __syncwarp();
+    double sum = 0.0;
+    if (lane == 0)
+        for (int e = 0; e < 256; ++e) sum += s_ex[e];
+    sum = __shfl_sync(0xffffffffu, sum, 0);
+    const float inv = (float) (1.0 / sum);
+    float p[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] = (float) (s_ex[lane + 32 * i] * inv);
+    __shared__ int s_ids[10];
+    __shared__ float s_w[10];
+    unsigned taken = 0u;   // bit i: this lane's expert lane + 32 i is already selected
+    for (int rank = 0; rank < k; ++rank) {
+        float best = -INFINITY;
+        int expert = 256;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = (taken >> i & 1u) ? -INFINITY : p[i];
+            if (v > best || (v == best && lane + 32 * i < expert)) { best = v; expert = lane + 32 * i; }
+        }
+#pragma unroll
+        for (int off = 16; off; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, off, 32);
+            const int oe = __shfl_xor_sync(0xffffffffu, expert, off, 32);
+            if (ov > best || (ov == best && oe < expert)) { best = ov; expert = oe; }
+        }
+        if ((expert & 31) == lane) {
+            taken |= 1u << (expert >> 5);
+            s_ids[rank] = expert;
+            s_w[rank] = best;
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) s += (double) s_w[i];
+        const double sc = fmax(s, 6.103515625e-05);
+        int* const out_ids = ids + (size_t) blockIdx.x * k;
+        float* const out_w = weights + (size_t) blockIdx.x * k;
+        for (int i = 0; i < k; ++i) {
+            out_ids[i] = s_ids[i];
+            out_w[i] = (float) ((double) s_w[i] / sc);
+        }
+    }
+}
 }  // namespace
 
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
@@ -189,6 +249,22 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         basalt::log::error("basalt", "router_top10: n_expert %d is past the kernel's %d", n_expert,
                      RT_MAX_THREADS * 64);
         std::exit(1);
+    }
+    if (n_expert == 256 && k == 8) {   // Qwen4's router: one warp a token, registers only
+        router_256_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(logits, k, ids, weights);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) {
+            basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        if (stream == nullptr) {
+            const cudaError_t s = cudaDeviceSynchronize();
+            if (s != cudaSuccess) {
+                basalt::log::error("basalt", "router_top10: %s", cudaGetErrorString(s));
+                std::exit(1);
+            }
+        }
+        return;
     }
     int threads = n_expert < RT_MAX_THREADS ? n_expert : RT_MAX_THREADS;
     threads = (threads + 31) & ~31;                  // at least one full warp, for the reductions
