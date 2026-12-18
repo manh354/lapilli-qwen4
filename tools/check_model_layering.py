@@ -6,8 +6,8 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-MODELS = ("qwen4exp", "deepseek41", "qwen35")
-NAMES = re.compile(r"qwen4exp|deepseek41|Flash-Next|DeepSeek|Qwen3\.8|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+MODELS = ("qwen4exp", "deepseek41", "qwen35", "hy4flash", "inkling2", "ernie55", "glm5next")
+NAMES = re.compile(r"qwen4exp|deepseek41|hy4flash|inkling2|ernie55|glm5next|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8|ERNIE-5\.5|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
 
@@ -87,6 +87,10 @@ WIDTH_OK = {
     "include/basalt/prefill/moe_mmq.hpp": "the Q2_0 blob layout of that format's instance",
     "include/basalt/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",
     "src/kernels/cpu/kq_avx2.cpp": "a loop bound in a comment",
+    "include/basalt/kernels/head_index.hpp": "the widths the index of a head is instantiated for; others have none",
+    "src/kernels/cuda/head_index.cu": "the widths the index of a head is instantiated for; others are refused",
+    "src/kernels/cuda/dense_mmvq.cu": "the widths the norm and quantizer kernel is instantiated for; others take the general one",
+    "src/dense/hgemm.hpp": "a slice of weight rows in a comment",
 }
 hits = []
 for f in tracked:
@@ -105,7 +109,7 @@ for f in py:
     if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):
         continue
     for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        if re.search(r"qwen4exp|deepseek41|\b24804[456]\b", line):
+        if re.search(r"qwen4exp|deepseek41|glm5next|\b24804[456]\b", line):
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("the server names a model outside serve/models", hits)
 sys.exit(status)
