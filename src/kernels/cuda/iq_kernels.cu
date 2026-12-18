@@ -3456,6 +3456,23 @@ bool down_sub8(const NativeExpertLayout& L) {
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
 }
 
+// Trial 4: the n_ff == 512 down rows of the five split IQ formats take native_down16_iq_kernel (gu2.cuh)
+template<int TD>
+bool down16_iq_launch(const NativeExpertLayout& L, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr,
+                      const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq,
+                      float* out, bool dep) {
+    if constexpr (TD == 21 || TD == 22 || TD == 18 || TD == 16 || TD == 17) {
+        if (down16_iq_on() && L.n_ff == 512 && L.n_embd > 0 && L.n_embd % 32 == 0 && L.d_row % 4 == 0 &&
+            L.down_off % 4 == 0) {
+            const dim3 g16((unsigned) ((L.n_embd + 31) / 32), grid.y);
+            if (dep) launch_dependent(native_down16_iq_kernel<TD, true, 4>, g16, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            else native_down16_iq_kernel<TD, false, 4><<<g16, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+            return true;
+        }
+    }
+    return false;
+}
+
 template<int TD>
 void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                  const int32_t* n_groups, const int32_t* ent_dst, const block_q8_1* hq, const NativeExpertLayout& L,
@@ -3467,6 +3484,7 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         if (dep) launch_dependent(native_down_sub8_kernel<TD, true>, g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
         else native_down_sub8_kernel<TD><<<g8, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
     }
+    else if (down16_iq_launch<TD>(L, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, out, dep)) {}
     else if (dep) {   // BASALT_EXP_LB >= 1: the down kernel at 3 blocks per SM (at 4 for level 3)
         if (exp_lb_level() == 3)
             launch_dependent(native_down_multi_kernel<TD, true, 4>, grid, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);

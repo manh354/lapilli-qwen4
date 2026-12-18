@@ -846,6 +846,108 @@ inline bool gu1s_requested() {
     return on;
 }
 
+// Trial 4: the n_ff == 512 (hb == 16) down kernel for the five split IQ formats (TD 16, 17, 18, 21, 22) over
+// gu2::Fmt2: grid table staged in shared memory (gu2::stage_grid), the fast Fmt2 decode (int2_at + __ldcs +
+// prmt_sign + neg) in both passes, and DOWN16_NC = 4 entries staged per batch (s_hq_buf 2304 B).
+// Lane t (0..7) of a row takes k = t then k = t + 8: the same two calls and same 8-lane xor tree as row_dot_16_sub8,
+// with the per-call product computed as d * f (fmul) and the second pass added with __fadd_rn: bit-identical.
+constexpr int DOWN16_NC = 4;
+template<int TD, int NC>
+__device__ __forceinline__ void down16_iq_dot(const uint8_t* wr, const block_q8_1* s_hq, const int (&xoff)[NC], int n,
+                                              int t, const uint32_t* s_grid, float (&s)[NC]) {
+    using F = gu2::Fmt2<TD>;
+    {
+        const typename F::W w = F::load(wr, t, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < n) {
+                float d, f;
+                F::apply(w, s_hq + xoff[c] + t, d, f);
+                s[c] = __fmul_rn(d, f);
+            }
+    }
+    {
+        const typename F::W w = F::load(wr, t + 8, s_grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c)
+            if (c < n) {
+                float d, f;
+                F::apply(w, s_hq + xoff[c] + t + 8, d, f);
+                s[c] = __fadd_rn(s[c], __fmul_rn(d, f));
+            }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c < n) {
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) s[c] += __shfl_xor_sync(0xffffffffu, s[c], o);
+        }
+    }
+}
+
+template<int TD, bool DEP = false, int MINB = 4>
+__global__ void __launch_bounds__(256, MINB)
+native_down16_iq_kernel(const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+                        const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+                        const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    const int ng = *n_groups;
+    if (blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TD>::kGridWords];
+    const uint32_t* s_grid = gu2::stage_grid<TD>(s_grid_buf, threadIdx.x);
+    __shared__ uint32_t s_hq_buf[DOWN16_NC * 16 * 9];
+    if constexpr (DEP) {
+        pdl_wait();
+        pdl_launch_dependents();
+    }
+    const int r = blockIdx.x * 32 + (threadIdx.x >> 3);
+    const int t = threadIdx.x & 7;
+    const bool valid_r = r < L.n_embd;
+    const size_t w_off = L.down_off + (size_t) (valid_r ? r : 0) * L.d_row;
+    const block_q8_1* s_hq = reinterpret_cast<const block_q8_1*>(s_hq_buf);
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1; e += DOWN16_NC) {
+            const int n = min(DOWN16_NC, e1 - e);
+            const uint32_t* src = reinterpret_cast<const uint32_t*>(hq + (size_t) e * 16);
+            const int words = n * (16 * 9);
+            __syncthreads();
+            for (int i = threadIdx.x; i < words; i += 256) s_hq_buf[i] = src[i];
+            __syncthreads();
+            if (valid_r) {
+                if (n == 1) {
+                    const int off1[1] = {0};
+                    float s1[1];
+                    down16_iq_dot<TD, 1>(wr, s_hq, off1, 1, t, s_grid, s1);
+                    if (t == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = s1[0];
+                } else if (n == 2) {
+                    const int off2[2] = {0, 16};
+                    float s2[2];
+                    down16_iq_dot<TD, 2>(wr, s_hq, off2, 2, t, s_grid, s2);
+                    if (t < 2) out[(size_t) ent_dst[e + t] * L.n_embd + r] = t == 0 ? s2[0] : s2[1];
+                } else {
+                    int off[DOWN16_NC];
+#pragma unroll
+                    for (int c = 0; c < DOWN16_NC; ++c) off[c] = min(c, n - 1) * 16;
+                    float s[DOWN16_NC];
+                    down16_iq_dot<TD, DOWN16_NC>(wr, s_hq, off, n, t, s_grid, s);
+#pragma unroll
+                    for (int c = 0; c < DOWN16_NC; ++c)
+                        if (c < n && t == c) out[(size_t) ent_dst[e + c] * L.n_embd + r] = s[c];
+                }
+            }
+        }
+    }
+}
+
+inline bool down16_iq_on() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_DOWN_V2");
+        return (e != nullptr && e[0] == '0') ? 0 : 1;
+    }();
+    return v == 1;
+}
+
 // whether native_gu2_kernel<.., KC> takes L's gate/up rows: KC calls a row (32 KC values), an even n_ff, 4-byte
 // aligned rows
 __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc = 80) {
