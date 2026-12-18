@@ -704,13 +704,16 @@ void launch_list(const float* y, int n_out, const int* k, VScratch* vs, unsigned
 enum class Q80pEnvMode { VHead, Mmvq, Off };
 Q80pEnvMode q80p_env_mode() {
     static const Q80pEnvMode mode = [] {
+        // default off: the bit-plane head wins a little on the verify head but the shared MTP draft head loses more
+        // (conv, spec 8: 101.05 tok/s off against 99.61 on).  Opt in with BASALT_Q80P_VHEAD=1|vhead.
         const char* v = std::getenv("BASALT_Q80P_VHEAD");
-        if (!v || !*v) return Q80pEnvMode::VHead;
-        if (std::strcmp(v, "0") == 0 || std::strcmp(v, "off") == 0 || std::strcmp(v, "false") == 0)
-            return Q80pEnvMode::Off;
+        if (!v || !*v) return Q80pEnvMode::Off;
+        if (std::strcmp(v, "1") == 0 || std::strcmp(v, "on") == 0 || std::strcmp(v, "true") == 0 ||
+            std::strcmp(v, "vhead") == 0)
+            return Q80pEnvMode::VHead;
         if (std::strcmp(v, "mmvq") == 0 || std::strcmp(v, "exact") == 0)
             return Q80pEnvMode::Mmvq;
-        return Q80pEnvMode::VHead;
+        return Q80pEnvMode::Off;
     }();
     return mode;
 }
