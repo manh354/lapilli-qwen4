@@ -117,6 +117,7 @@ struct ModelSources {
     FileRange dense, dense_index, experts, experts_layout, hc8;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     FileRange dflash;                 ///< the DFlash 2 block drafter (F16 safetensors, 85 tensors)
+    FileRange dfly2;                  ///< the DFly2-QSA block drafter (F16 safetensors, 73 tensors)
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
     FileRange vision;
     /// The file that serves the source GGUF tensors and metadata when they come from a .basalt, else empty.

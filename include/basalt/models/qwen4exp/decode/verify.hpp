@@ -385,6 +385,12 @@ public:
     const float* final_R_all() const { return next_ ? next_->final_R_all() : R_; }
     /// [5][max_t][n_embd] floats: the DFlash 2 block drafter's taps (layers 19/23/27/31/35), filled by the layer recorder.
     void set_dflash_taps(float* buf) { dflash_taps_ = buf; }
+    /// DFly2-QSA block drafter: snapshot of the QSA selection for the layers 23/27/31/35/39 [5][T][cap_],
+    /// filled by the QSA recorder. Null: no snapshot.
+    void set_dfly2_sel(int32_t* buf) { dfly2_sel_ = buf; }
+    int32_t* dfly2_sel() const { return dfly2_sel_; }
+    /// The head-mixed rows of the last window [T][n_embd]: the hidden the head read.
+    const float* head_mixed() const { return head_mixed_; }
 
     /// The GPU plan the pool writes each layer (VRAM hits + the PCIe share of the misses); give it to the
     /// dispatch (`ExpertDispatch::plan`) before the first `run`.
@@ -664,6 +670,7 @@ private:
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *commit_ = nullptr;
     float *ple_ = nullptr, *emb_ = nullptr, *R_ = nullptr, *mixed_ = nullptr, *bo_ = nullptr;
     float* dflash_taps_ = nullptr;                             // [5][max_t][n_embd] or null (see set_dflash_taps)
+    int32_t* dfly2_sel_ = nullptr;                             // [5][max_t][cap_] snapshot of sel_ (DFly2-QSA drafter)
     float *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *xn_ = nullptr;
     uint8_t* xq_ = nullptr;                                   // T columns of q8_1
     uint8_t* sh_xq_ = nullptr;                                // T columns of q8_1 for shared expert branch

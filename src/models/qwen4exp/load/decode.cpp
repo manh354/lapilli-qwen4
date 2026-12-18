@@ -1,6 +1,8 @@
 #include "basalt/models/qwen4exp/shared_names.hpp"
 #include "context.hpp"
 #include "basalt/models/qwen4exp/decode/dflash.hpp"
+#include "basalt/models/qwen4exp/decode/dfly2.hpp"
+#include "basalt/models/qwen4exp/decode/layer.hpp"
 
 namespace basalt::models::qwen4exp::generate {
 
@@ -80,13 +82,35 @@ int decode(Context& context) {
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             return fatal_start_error(err);
         }
-        const bool use_dflash = !srcs.dflash.empty();
+        const bool use_dfly2 = !srcs.dfly2.empty() && std::getenv("BASALT_DFLY2") != nullptr;
+        auto& dfly2 = basalt::core::Dfly2Drafter::instance();
+        if (use_dfly2) {
+            if (!dfly2.load(srcs.dfly2, &native_head, g.n_embd, n_vocab, err)) return fatal_start_error(err);
+        }
+        const bool use_dflash = !srcs.dflash.empty() && !use_dfly2;
         auto& dflash = basalt::core::DflashDrafter::instance();
         if (use_dflash) {
             if (!dflash.load(srcs.dflash, &native_head, g.n_embd, n_vocab, err)) return fatal_start_error(err);
             ver.set_dflash_taps(dflash.verify_taps());
         }
-        const bool use_mtp = !o.mtp.empty() && !use_dflash;
+        const bool use_mtp = !o.mtp.empty() && !use_dflash && !use_dfly2;
+        // DFly2-QSA: the five target QSA states the drafter reads (layers 23/27/31/35/39).
+        basalt::kernels::QsaShapes d2_shape = basalt::kernels::qsa_real_shapes();
+        d2_shape.n_head = g.n_head; d2_shape.n_head_kv = g.n_head_kv; d2_shape.head_dim = g.head_dim;
+        d2_shape.idx_n_head = g.idx_q_heads; d2_shape.idx_dim = g.idx_key_dim;
+        const int64_t d2_cap = basalt::kernels::qsa_selection_width(basalt::kernels::kTopkMaxCells, d2_shape);
+        const basalt::core::QsaState* d2_qsa[5] = {nullptr, nullptr, nullptr, nullptr, nullptr};
+        if (use_dfly2) {
+            static const int kD2Layers[5] = {23, 27, 31, 35, 39};
+            int64_t qi = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (basalt::core::is_qsa_layer(g, l)) {
+                    for (int k = 0; k < 5; ++k) if (l == kD2Layers[k]) d2_qsa[k] = &ss.qsa_states[qi];
+                    ++qi;
+                }
+            }
+            for (int k = 0; k < 5; ++k) if (d2_qsa[k] == nullptr) return fatal_start_error("dfly2: target QSA layer 23/27/31/35/39 not found");
+        }
         if (use_mtp && !mtp.bind(wt, &native_head, ver.final_R_all(), err)) {
             return fatal_start_error(err);
         }
@@ -231,6 +255,7 @@ int decode(Context& context) {
             }
             if (first_window) T = 1;
             if (use_dflash && !first_window) T = dflash_T;
+            if (use_dfly2 && !first_window) T = dflash_T;
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
@@ -250,7 +275,7 @@ int decode(Context& context) {
             window[0] = x;
             for (int i = 1; i < T; ++i) {
                 const size_t at = produced.size() - 1 + (size_t) i;
-                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_dflash) ? drafts[(size_t) i - 1]
+                int32_t d = from_sfx ? sbuf[(size_t) i - 1] : (use_mtp || use_dflash || use_dfly2) ? drafts[(size_t) i - 1]
                                                     : at < oracle.size() ? (int32_t) oracle[at] : 0;
                 if (o.spec_corrupt > 0 && (++corrupt_counter % o.spec_corrupt) == 0) d = (d + 1) % (int32_t) n_vocab;
                 window[(size_t) i] = d;
@@ -305,7 +330,15 @@ int decode(Context& context) {
             if (use_mtp && !from_sfx) cum_adapt.observe(dprob.data(), T - 1, a);
             if (use_mtp) mtp.set_cum_th(cum_adapt.th());
             bool drafted = true;
-            if (use_dflash) {
+            if (use_dfly2) {
+                if ((int64_t) produced.size() < o.max_new) {
+                    const int nd = dfly2.after_window(p, a + 1, outv[(size_t) a], drafts.data(), dprob.data(),
+                                                      (int) (S_mtp - 1), err, ver.head_mixed(), T, ver.dfly2_sel(), d2_cap,
+                                                      d2_qsa, d2_shape);
+                    if (nd < 0) return fatal_start_error(err);
+                    dflash_T = policy.window(dprob.data(), nd);
+                }
+            } else if (use_dflash) {
                 if ((int64_t) produced.size() < o.max_new) {
                     const int nd = dflash.after_window(p, a + 1, outv[(size_t) a], drafts.data(), dprob.data(),
                                                        (int) (S_mtp - 1), err);
@@ -327,7 +360,7 @@ int decode(Context& context) {
             p += a + 1;
             const double round_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             total_ms += round_ms;
-            if (use_dflash) { if (timed_round && !from_sfx) policy.observe_window(dprob.data(), T, a, round_ms); }
+            if (use_dflash || use_dfly2) { if (timed_round && !from_sfx) policy.observe_window(dprob.data(), T, a, round_ms); }
             else if (timed_round) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             if (rounds % 64 == 0)
                 basalt::log::info("basalt generate", "position %lld, %lld tokens, %lld rounds", (long long) p,

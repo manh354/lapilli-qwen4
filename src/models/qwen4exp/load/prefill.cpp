@@ -27,7 +27,7 @@ int prefill(Context& context) {
     auto& pool = *context.pool;
 
     // ---- DFlash 2 block drafter: load its weights now and install the prompt tap ring before the prompt runs
-    if (!context.srcs->dflash.empty()) {
+    if (!context.srcs->dflash.empty() && std::getenv("BASALT_DFLY2") == nullptr) {
         auto& df = basalt::core::DflashDrafter::instance();
         if (!df.load(context.srcs->dflash, &native_head, g.n_embd, *context.n_vocab, err)) {
             return fatal_start_error(err);

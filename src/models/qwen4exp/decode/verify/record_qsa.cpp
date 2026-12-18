@@ -266,6 +266,18 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
         qsa_block_topk(v_.scores_, v_.step_, n, v_.max_blocks_, v_.cap_, s,
                        v_.sel_, cs);
     }
+    if (v_.dfly2_sel_ != nullptr) {   // DFly2-QSA drafter: keep every row's selection for layers 23/27/31/35/39
+        static const int kDfly2SelLayers[5] = {23, 27, 31, 35, 39};
+        for (int k = 0; k < 5; ++k)
+            if (l == kDfly2SelLayers[k]) {
+                if (cudaMemcpyAsync(v_.dfly2_sel_ + (size_t) k * (size_t) n * (size_t) v_.cap_, v_.sel_,
+                                    (size_t) n * (size_t) v_.cap_ * sizeof(int32_t), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    err = "verify: the DFly2 selection snapshot failed";
+                    return false;
+                }
+                break;
+            }
+    }
     stamp(l, 11);
     // KV streaming: the n selections' blocks resident (device-side, inside the graph)
     qsa_kv_resolve(st, *v_.g_, v_.sel_, v_.step_, n, v_.cap_, cs);
