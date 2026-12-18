@@ -1322,6 +1322,20 @@ int device_sms() {
 // activation blocks once per CTA (int2 words + pre-converted float scales, bank-conflict-free LDS.64).
 // Walks virtual warps v = 0..3 and ascending m (kb = 32*m + 8*v + lane/4), folds v in ascending order, then
 // warp_sum: bitwise identical to native_small_q80_kernel for every column.
+// Q8_0 blocks are 34 bytes: a block starts 0 or 2 mod 4 and a lane's 8-byte qs slice (qs + 8q) follows that parity.
+// Read it as three aligned 32-bit words shifted together instead of four 16-bit loads.  The third word is only read
+// when it lies inside the tensor (it is unused when the first word is already aligned).
+__device__ __forceinline__ void load_q80_qs_pair(const Q80Block* b, int kqs, uintptr_t wend, int& v0, int& v1) {
+    const uintptr_t a = reinterpret_cast<uintptr_t>(b->qs + 4 * kqs);
+    const uint32_t* w2p = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
+    const uint32_t w0 = __ldg(w2p), w1 = __ldg(w2p + 1);
+    const unsigned sh = (unsigned) (a & 3u) << 3;
+    uint32_t w2 = 0;
+    if (sh != 0 && a + 12 <= wend) w2 = __ldg(w2p + 2);
+    v0 = (int) __funnelshift_r(w0, w1, sh);
+    v1 = (int) __funnelshift_r(w1, w2, sh);
+}
+
 template<int NCOLS, int NB, int NW>
 __launch_bounds__(NW * WARP)
 __global__ void native_q8_0_staged_kernel(const Q80Block* __restrict__ w,
@@ -1352,28 +1366,43 @@ __global__ void native_q8_0_staged_kernel(const Q80Block* __restrict__ w,
     const int kqs = 2 * q;
     const int kb_lane = lane >> 2;
     const Q80Block* wrow = w + std::size_t(row) * NB;
+    const uintptr_t wend = reinterpret_cast<uintptr_t>(w) + std::size_t(n_out) * NB * sizeof(Q80Block);
     float total[NCOLS];
     constexpr int NV = NB < 32 ? (NB / 8) : 4;
     constexpr int NM = NB < 32 ? 1 : (NB / 32);
-#pragma unroll
+    // All NM blocks of a v-step are loaded before their DP4A work when the register budget allows (NB <= 64);
+    // NB == 128 (8 columns x 128 blocks) prefetches 2 at a time to stay within 128 registers.
+    constexpr int PM = (NB == 128) ? 2 : NM;
     for (int v = 0; v < NV; ++v) {
         float sv[NCOLS];
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) sv[j] = 0.0f;
 #pragma unroll
-        for (int m = 0; m < NM; ++m) {
-            const int kb = 32 * m + 8 * v + kb_lane;
-            const Q80Block* b = wrow + kb;
-            const int v0 = load_int_b2(b->qs, kqs);
-            const int v1 = load_int_b2(b->qs, kqs + 1);
-            const float d0 = __half2float(b->d);
+        for (int m0 = 0; m0 < NM; m0 += PM) {
+            int pv0[PM], pv1[PM];
+            float pd[PM];
 #pragma unroll
-            for (int j = 0; j < NCOLS; ++j) {
-                const int2 u = xs_q[j][kb][q];
-                int sumi = 0;
-                sumi = DP4A(v0, u.x, sumi);
-                sumi = DP4A(v1, u.y, sumi);
-                sv[j] += d0 * xs_d[j][kb] * float(sumi);
+            for (int mm = 0; mm < PM; ++mm) {
+                const int m = m0 + mm;
+                if (m < NM) {
+                    const Q80Block* b = wrow + (32 * m + 8 * v + kb_lane);
+                    load_q80_qs_pair(b, kqs, wend, pv0[mm], pv1[mm]);
+                    pd[mm] = __half2float(__ldg(&b->d));
+                }
+            }
+#pragma unroll
+            for (int mm = 0; mm < PM; ++mm) {
+                const int m = m0 + mm;
+                if (m < NM) {
+                    const int kb = 32 * m + 8 * v + kb_lane;
+#pragma unroll
+                    for (int j = 0; j < NCOLS; ++j) {
+                        const int2 u = xs_q[j][kb][q];
+                        int sumi = DP4A(pv0[mm], u.x, 0);
+                        sumi = DP4A(pv1[mm], u.y, sumi);
+                        sv[j] += pd[mm] * xs_d[j][kb] * float(sumi);
+                    }
+                }
             }
         }
 #pragma unroll
@@ -1529,6 +1558,14 @@ bool launch_q6_k_staged(const void* weights, const void* x_q8_1, float* y, int n
     }
 }
 
+static int q80_staged_min_cols() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_Q80_MIN");
+        return e ? std::atoi(e) : 4;
+    }();
+    return v;
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1542,7 +1579,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     if constexpr (std::is_same_v<F, Q80Traits>) {
         // smem-staged columns pay at T >= 4; at T = 2..3 the direct warp-per-row Q80Traits kernel (weights read once
         // across the columns) is the faster path, so the staged launch is gated to the wider windows.
-        if constexpr (NCOLS >= 4) {
+        if (NCOLS >= q80_staged_min_cols()) {
             if (launch_q8_0_staged<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
         }
     }
