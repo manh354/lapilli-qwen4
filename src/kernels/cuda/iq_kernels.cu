@@ -3393,7 +3393,16 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         }
     }
     if constexpr (kGu2<TG>) {
-        // BASALT_GU1=1: 1-row-per-warp Fmt2 gate/up kernel (A/B switch; same bits as native_gu2_kernel)
+        // BASALT_GU1S=1: streaming-decode 128-thread 1-row/warp kernel (Trial 2+3); same bits as native_gu1_kernel
+        if constexpr (TG == 16 || TG == 17 || TG == 18 || TG == 21 || TG == 22) {
+            if (allow_mma && gu1s_requested() && !g_old_kernels && gu2_usable(L, 64)) {
+                constexpr int ROWS = 128 / 32;
+                const dim3 g1s((unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS), grid.y);
+                native_gu1s_kernel<TG, TG, 64><<<g1s, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+                return;
+            }
+        }
+        // default: 1-row-per-warp Fmt2 gate/up kernel (BASALT_GU1=0 -> native_gu2_kernel)
         if (allow_mma && gu1_requested() && !g_old_kernels && gu2_usable(L, 64)) {
             const dim3 g1((unsigned) ((2 * L.n_ff + GU1_ROWS - 1) / GU1_ROWS), grid.y);
             native_gu1_kernel<TG, TG, 64><<<g1, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);

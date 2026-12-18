@@ -479,6 +479,250 @@ __device__ __forceinline__ void pair1(const uint8_t* blob, int row, int e0, int 
         }
     }
 }
+
+// ---------------------------------------------------------------- streaming decode (Trial 2): compact raw state, p = 0..3
+// dot_stream decodes one call k of a row on the fly: only the raw block words (q0,q1,sg,qh,sc,dw) are held, each
+// p = 0..3 step looks up its two grid words and folds the dp4a chain straight into the per-column integer sums; the
+// block scale product is applied once at the end exactly as Fmt2::apply does.  The integer adds are exact and the
+// 8 dp4a calls run in Fmt2::apply's j = 0..7 order, so every result is bit-identical to Fmt2.
+template<int TY, int NC>
+__device__ __forceinline__ void dot_stream(const uint8_t* row, int k, const uint32_t* __restrict__ grid,
+                                           const block_q8_1* __restrict__ xq, const int (&xoff)[NC], int n,
+                                           float (&s)[NC]) {
+    if constexpr (TY == 21) {   // IQ3_S: 110-byte blocks
+        const uint8_t* b = row + (k >> 3) * 110;
+        const int j = k & 7;
+        uint32_t q0, q1;
+        int2_at(b + 2 + 8 * j, q0, q1);
+        const uint32_t sg = int_at(b + 74 + 4 * j);
+        const uint32_t qh = b[66 + j];
+        const uint32_t sc = b[106 + (j >> 1)];
+        const int ls = 1 + 2 * (int) ((sc >> (4 * (j & 1))) & 0x0Fu);
+        const float dw = __half2float(*(const __half*) b);
+        int si[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) si[c] = 0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t q = p < 2 ? q0 : q1, sft = 16u * (p & 1u);
+            const uint32_t g0 = grid[((q >> sft) & 0xffu) | ((qh << (8 - 2 * p)) & 0x100u)];
+            const uint32_t g1 = grid[((q >> (sft + 8)) & 0xffu) | ((qh << (7 - 2 * p)) & 0x100u)];
+            uint32_t m0, m1;
+            masks((sg >> (8 * p)) & 0xffu, m0, m1);
+            const int w0 = neg(g0, m0), w1 = neg(g1, m1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < n) {
+                    const block_q8_1* xc = xq + xoff[c] + k;
+                    si[c] = ggml_cuda_dp4a(w0, get_int_b4(xc->qs, 2 * p), si[c]);
+                    si[c] = ggml_cuda_dp4a(w1, get_int_b4(xc->qs, 2 * p + 1), si[c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                const float d = dw * __low2float((xq + xoff[c] + k)->ds);
+                s[c] = __fmaf_rn(d, (float) (si[c] * ls), s[c]);
+            }
+        }
+    } else if constexpr (TY == 18) {   // IQ3_XXS: 98-byte blocks
+        const uint8_t* b = row + (k >> 3) * 98;
+        const int j = k & 7;
+        uint32_t q0, q1;
+        int2_at(b + 2 + 8 * j, q0, q1);
+        const uint32_t aux = int_at(b + 66 + 4 * j);
+        const char* gb = (const char*) grid;
+        const int ls = (int) (aux >> 28);
+        const float dw = __half2float(*(const __half*) b);
+        int si[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) si[c] = 0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint32_t q = p < 2 ? q0 : q1, sft = 16u * (p & 1u);
+            const uint32_t g0 = *(const uint32_t*) (gb + (((q >> sft) << 2) & 0x3fcu));
+            const uint32_t g1 = *(const uint32_t*) (gb + ((q >> (sft + 6)) & 0x3fcu));
+            uint32_t m0, m1;
+            kmasks((aux >> (7 * p)) & 0x7fu, m0, m1);
+            const int w0 = neg(g0, m0), w1 = neg(g1, m1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < n) {
+                    const block_q8_1* xc = xq + xoff[c] + k;
+                    si[c] = ggml_cuda_dp4a(w0, get_int_b4(xc->qs, 2 * p), si[c]);
+                    si[c] = ggml_cuda_dp4a(w1, get_int_b4(xc->qs, 2 * p + 1), si[c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                const float d = dw * __low2float((xq + xoff[c] + k)->ds);
+                const int sv = (ls * si[c] + si[c] / 2) / 2;
+                s[c] = __fmaf_rn(d, (float) sv, s[c]);
+            }
+        }
+    } else if constexpr (TY == 22 || TY == 17) {   // IQ2_S 82-byte / IQ2_XS 74-byte blocks (dp8_ls2)
+        const int blk = TY == 22 ? 82 : 74;
+        const uint8_t* b = row + (k >> 3) * blk;
+        const int j = k & 7;
+        uint32_t q0, q1;
+        int2_at(b + 2 + 8 * j, q0, q1);
+        const char* gb = (const char*) grid;
+        const uint32_t sc = TY == 22 ? b[74 + j] : b[66 + j];
+        const int ls0 = (int) (sc & 0x0Fu), ls1 = (int) (sc >> 4);
+        const float dw = __half2float(*(const __half*) b);
+        int s0[NC], s1[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) s0[c] = s1[c] = 0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            int w0, w1;
+            if constexpr (TY == 22) {
+                const uint32_t qs = TY == 22 ? int_at(b + 2 + 4 * j) : 0u;
+                const uint32_t sg = int_at(b + 34 + 4 * j);
+                const uint32_t qh = b[66 + j];
+                const uint2 gp = ((const uint2*) gb)[((qs >> (8 * p)) & 0xffu) | ((qh << (8 - 2 * p)) & 0x300u)];
+                uint32_t m0, m1;
+                masks((sg >> (8 * p)) & 0xffu, m0, m1);
+                w0 = neg(gp.x, m0);
+                w1 = neg(gp.y, m1);
+            } else {
+                const uint32_t q = ((p < 2 ? q0 : q1) >> (16 * (p & 1))) & 0xffffu;
+                const uint2 gp = *(const uint2*) (gb + ((q << 3) & 0xff8u));
+                uint32_t m0, m1;
+                kmasks(q >> 9, m0, m1);
+                w0 = neg(gp.x, m0);
+                w1 = neg(gp.y, m1);
+            }
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < n) {
+                    const block_q8_1* xc = xq + xoff[c] + k;
+                    const int u0 = get_int_b4(xc->qs, 2 * p), u1 = get_int_b4(xc->qs, 2 * p + 1);
+                    if (p < 2) {
+                        s0[c] = ggml_cuda_dp4a(w0, u0, s0[c]);
+                        s0[c] = ggml_cuda_dp4a(w1, u1, s0[c]);
+                    } else {
+                        s1[c] = ggml_cuda_dp4a(w0, u0, s1[c]);
+                        s1[c] = ggml_cuda_dp4a(w1, u1, s1[c]);
+                    }
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                const float d = dw * __low2float((xq + xoff[c] + k)->ds);
+                const int sv = (s0[c] * ls0 + s1[c] * ls1 + (s0[c] + s1[c]) / 2) / 4;
+                s[c] = __fmaf_rn(d, (float) sv, s[c]);
+            }
+        }
+    } else if constexpr (TY == 16) {   // IQ2_XXS: 66-byte blocks
+        const uint8_t* b = row + (k >> 3) * 66;
+        uint32_t q, aux;
+        int2_at(b + 2 + 8 * (k & 7), q, aux);
+        const char* gb = (const char*) grid;
+        const int ls = (int) (aux >> 27 | 1u);
+        const float dw = __half2float(*(const __half*) b);
+        int si[NC];
+#pragma unroll
+        for (int c = 0; c < NC; ++c) si[c] = 0;
+#pragma unroll
+        for (int p = 0; p < 4; ++p) {
+            const uint2 gp = *(const uint2*) (gb + (((q >> (8 * p)) << 3) & 0x7f8u));
+            uint32_t m0, m1;
+            kmasks((aux >> (7 * p)) & 0x7fu, m0, m1);
+            const int w0 = neg(gp.x, m0), w1 = neg(gp.y, m1);
+#pragma unroll
+            for (int c = 0; c < NC; ++c) {
+                if (c < n) {
+                    const block_q8_1* xc = xq + xoff[c] + k;
+                    si[c] = ggml_cuda_dp4a(w0, get_int_b4(xc->qs, 2 * p), si[c]);
+                    si[c] = ggml_cuda_dp4a(w1, get_int_b4(xc->qs, 2 * p + 1), si[c]);
+                }
+            }
+        }
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                const float d = dw * __low2float((xq + xoff[c] + k)->ds);
+                s[c] = __fmaf_rn(d, (float) (si[c] * ls / 8), s[c]);
+            }
+        }
+    }
+}
+
+template<int TY, int NC, int KC>
+__device__ __forceinline__ void rows1s(const uint8_t* row, int r, int e, int n, const int32_t* __restrict__ ent_tok,
+                                       const block_q8_1* __restrict__ xq, float* __restrict__ dst, int n_ff,
+                                       const uint32_t* grid, int lane) {
+    static_assert(KC == 64, "rows1s: 2048-value rows only");
+    int xoff[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) xoff[c] = ent_tok[e + min(c, n - 1)] * KC;
+    float s[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+#pragma unroll 1
+    for (int it = 0; it < KC / 32; ++it) dot_stream<TY, NC>(row, lane + 32 * it, grid, xq, xoff, n, s);
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c < n) {
+            s[c] = warp_sum(s[c]);
+            if (lane == c) dst[(size_t) (e + c) * n_ff + r] = s[c];
+        }
+    }
+}
+
+template<int TY, int KC = 64>
+__device__ __forceinline__ void pair1s(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
+                                       const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
+                                       float* __restrict__ gate, float* __restrict__ up, const uint32_t* grid, int lane) {
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const int n_ff = (int) L.n_ff, rb = (int) (is_up ? L.up_row : L.gu_row);
+    const uint8_t* wr = blob + (is_up ? L.up_off : 0) + (size_t) r * rb;
+    float* dst = is_up ? up : gate;
+    for (int e = e0; e < e1;) {
+        const int n = e1 - e;
+        if (n == 1) {
+            rows1s<TY, 1, KC>(wr, r, e, 1, ent_tok, xq, dst, n_ff, grid, lane);
+            e += 1;
+        } else if (n == 2) {
+            rows1s<TY, 2, KC>(wr, r, e, 2, ent_tok, xq, dst, n_ff, grid, lane);
+            e += 2;
+        } else {
+            rows1s<TY, 3, KC>(wr, r, e, 3, ent_tok, xq, dst, n_ff, grid, lane);
+            e += 3;
+        }
+    }
+}
+
+// grid staging for an NT-thread CTA (same tables as stage_grid<TY>)
+template<int TY, int NT>
+__device__ __forceinline__ const uint32_t* stage_grid_n(uint32_t* s, int tid) {
+    if constexpr (TY == 16) {
+        uint2* dst = (uint2*) s;
+        const uint2* src = (const uint2*) iq2xxs_grid;
+        for (int i = tid; i < 256; i += NT) dst[i] = src[i];
+    } else if constexpr (TY == 17) {
+        uint2* dst = (uint2*) s;
+        const uint2* src = (const uint2*) iq2xs_grid;
+        for (int i = tid; i < 512; i += NT) dst[i] = src[i];
+    } else if constexpr (TY == 22) {
+        uint2* dst = (uint2*) s;
+        const uint2* src = (const uint2*) iq2s_grid;
+        for (int i = tid; i < 1024; i += NT) dst[i] = src[i];
+    } else if constexpr (TY == 18) {
+        for (int i = tid; i < 256; i += NT) s[i] = iq3xxs_grid[i];
+    } else if constexpr (TY == 21) {
+        for (int i = tid; i < 512; i += NT) s[i] = iq3s_grid[i];
+    }
+    __syncthreads();
+    return s;
+}
 }  // namespace gu2
 
 template<int TG> inline constexpr bool kGu2 = TG == 16 || TG == 17 || TG == 18 || TG == 19 || TG == 21 || TG == 22;
@@ -551,8 +795,52 @@ native_gu1_kernel(const unsigned long long* __restrict__ grp_ptr,
 }
 
 inline bool gu1_requested() {
-    static const bool on = [] {
+    // default ON (1-row/warp Fmt2 kernel); BASALT_GU1=0 falls back to native_gu2_kernel
+    static const int v = [] {
         const char* e = std::getenv("BASALT_GU1");
+        return (e != nullptr && e[0] == '0') ? 0 : 1;
+    }();
+    return v == 1;
+}
+
+// Trial 2+3: streaming-decode 1-row/warp kernel, 128 threads (4 warps) a CTA, one row a warp.
+// Target: <= 48 registers -> 10 CTA/SM = 40 warps = 62.5% occupancy on V100.
+constexpr int GU1S_ROWS = 4;
+template<int TG> inline constexpr int kGu1sMinBlocks = (TG == 22 || TG == 17) ? 9 : 10;
+template<int TG, int TU = TG, int KC = 64, int NT = 128, int MINB = kGu1sMinBlocks<TG>>
+__global__ void __launch_bounds__(NT, MINB)
+native_gu1s_kernel(const unsigned long long* __restrict__ grp_ptr,
+                   const int32_t* __restrict__ grp_start,
+                   const int32_t* __restrict__ n_groups,
+                   const int32_t* __restrict__ ent_tok,
+                   const block_q8_1* __restrict__ xq,
+                   NativeExpertLayout L,
+                   float* __restrict__ gate,
+                   float* __restrict__ up) {
+    basalt::kernels::pdl_launch_dependents();
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    const uint32_t* s_grid = gu2::stage_grid_n<TG, NT>(s_grid_buf, threadIdx.x);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * (NT / 32) + warp;
+    if (row >= 2 * L.n_ff) return;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        if constexpr (TG != TU) {
+            if (row >= L.n_ff) {
+                gu2::pair1s<TU, KC>(blob, row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate, up,
+                                    gu2::table_grid<TU>(), lane);
+                continue;
+            }
+        }
+        gu2::pair1s<TG, KC>(blob, row, grp_start[g], grp_start[g + 1], ent_tok, xq, L, gate, up, s_grid, lane);
+    }
+}
+
+inline bool gu1s_requested() {
+    static const bool on = [] {
+        const char* e = std::getenv("BASALT_GU1S");
         return e != nullptr && e[0] == '1';
     }();
     return on;
