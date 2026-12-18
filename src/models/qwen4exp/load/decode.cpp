@@ -287,8 +287,10 @@ int decode(Context& context) {
             // on the GPU or the CPU (they round differently) would depend on the copy's timing
             apply_pending(true);
             if (!ver.run(T, window.data(), p, &drive_pool_multi, &drive, outv.data(), err)) {
+                basalt::log::info("dfly2", "before ver.run T=%d p=%lld", T, (long long) p);
                 return fatal_start_error(err);
             }
+            basalt::log::info("dfly2", "after ver.run");
             if (drive.d.failed) {
                 basalt::log::error("basalt generate", "the expert pool failed at layer %lld expert %lld: %s",
                              (long long) drive.d.fail_layer, (long long) drive.d.fail_expert,
@@ -307,10 +309,12 @@ int decode(Context& context) {
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
                 adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+            basalt::log::info("dfly2", "before commit");
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();
                 return fatal_start_error(err);
             }
+            basalt::log::info("dfly2", "after commit a=%d", a);
             ++rounds;
             drafts_total += T - 1;
             drafts_ok += a;

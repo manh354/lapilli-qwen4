@@ -42,6 +42,7 @@ bool parse_header(const std::string& hdr, std::map<std::string, TensorInfo>& out
         size_t ks = ++i; while (i < n && hdr[i] != '"') i++;
         std::string key = hdr.substr(ks, i - ks); i++;
         if (i < n && hdr[i] == ':') i++;
+        while (i < n && (hdr[i] == ' ' || hdr[i] == '\t' || hdr[i] == '\n')) i++;
         if (key == "__metadata__") { int depth = 0; bool instr = false; for (; i < n; ++i) { char c = hdr[i]; if (instr) { if (c == '"' && hdr[i-1] != '\\') instr = false; continue; } if (c == '"') { instr = true; continue; } if (c == '{' || c == '[') depth++; else if (c == '}' || c == ']') { depth--; if (depth == 0) { i++; break; } } } continue; }
         if (i >= n || hdr[i] != '{') return fail("dfly2 header: expected { for tensor");
         i++;
@@ -53,6 +54,7 @@ bool parse_header(const std::string& hdr, std::map<std::string, TensorInfo>& out
             size_t fs = ++i; while (i < n && hdr[i] != '"') i++;
             std::string f = hdr.substr(fs, i - fs); i++;
             if (i < n && hdr[i] == ':') i++;
+            while (i < n && (hdr[i] == ' ' || hdr[i] == '\t' || hdr[i] == '\n')) i++;
             if (f == "dtype") {
                 if (i >= n || hdr[i] != '"') return fail("dfly2 header: dtype string");
                 size_t vs = ++i; while (i < n && hdr[i] != '"') i++;
@@ -104,6 +106,7 @@ bool is_norm(const std::string& n, const TensorInfo& ti) {
 struct Dfly2Drafter::Impl {
     const NativeHead* head = nullptr;
     int64_t n_vocab = 0;
+    float conf_bias = 0.0f;
     cudaStream_t st = nullptr;
     bool ready = false;
     std::map<std::string, void*> w16;   // F16 matrices (device), one arena
@@ -193,6 +196,7 @@ bool Dfly2Drafter::load(const FileRange& sec, const NativeHead* head, int64_t n_
             m.w16[name] = (uint8_t*) m.w16arena + placed[name];
         }
     }
+    { auto itb = fhost.find("dfly2.confidence_head.proj.bias"); if (itb != fhost.end()) m.conf_bias = itb->second[0]; }
     for (auto& kv : fhost) {
         float* d = nullptr;
         if (cudaMalloc(&d, kv.second.size() * sizeof(float)) != cudaSuccess ||
@@ -233,11 +237,12 @@ int Dfly2Drafter::after_window(int64_t pos0, int kept, int32_t anchor, int32_t* 
     auto fail = [&](const char* e) { err = std::string("dfly2: ") + e; return -1; };
     if (!m.ready) return fail("not loaded");
     if (kept < 1 || kept > n_rows) return fail("bad kept count");
-    const int64_t apos = pos0 + kept - 1;
-    const int64_t width = basalt::kernels::qsa_selection_width(apos + 1, shape);
+    const int64_t apos = pos0 + kept;
+    const int64_t width = basalt::kernels::qsa_selection_width(apos, shape);
     if (width <= 0 || width > 2051) return fail("bad selection width");
     if (shape.n_head_kv != kNKV || shape.head_dim != kHD) return fail("unsupported QSA geometry");
     const int T = (int) kBlock;
+    basalt::log::info("dfly2", "after_window enter: pos0=%lld kept=%d apos=%lld width=%lld n_rows=%lld sel_cap=%lld", (long long) pos0, kept, (long long) apos, (long long) width, (long long) n_rows, (long long) sel_cap);
     for (int k = 0; k < 5; ++k) {
         const QsaState& st = *qsa5[k];
         if (!st.kv_int8) return fail("the DFly2-QSA drafter needs --kv int8 (the target QSA cache is not int8)");
@@ -249,6 +254,7 @@ int Dfly2Drafter::after_window(int64_t pos0, int kept, int32_t anchor, int32_t* 
                                  m.ctxK[k], m.ctxV[k], m.st);
     }
     std::vector<int32_t> p3((size_t) kBlock * 3);
+    basalt::log::info("dfly2", "gather done");
     for (int t = 0; t < kBlock; ++t) p3[(size_t) t * 3] = p3[(size_t) t * 3 + 1] = p3[(size_t) t * 3 + 2] = (int32_t) (apos + t);
     cudaMemcpyAsync(m.d_pos, p3.data(), p3.size() * sizeof(int32_t), cudaMemcpyHostToDevice, m.st);
     int32_t tok8[kBlock]; tok8[0] = anchor; for (int t = 1; t < kBlock; ++t) tok8[t] = kMaskId;
@@ -259,12 +265,13 @@ int Dfly2Drafter::after_window(int64_t pos0, int kept, int32_t anchor, int32_t* 
     kernels::RopeSpec rope; rope.rot = 64; rope.theta = kTheta;
 
     // ---- slot 0 anchor fusion: x[0] = h_{a-1} + gate * eh_proj(cat(enorm(e_a), hnorm(h_{a-1})))
-    const float* hprev = (kept >= 2) ? hidden + (size_t) (kept - 2) * (size_t) kH : m.last_hidden;
+    const float* hprev = hidden + (size_t) (kept - 1) * (size_t) kH;
     kernels::rms_norm_rows(m.x, m.f("dfly2.mtp_fusion.enorm.weight"), m.tmp, 1, kH, kEps, m.st);
     kernels::rms_norm_rows(hprev, m.f("dfly2.mtp_fusion.hnorm.weight"), m.tmp + kH, 1, kH, kEps, m.st);
     kernels::dfly2_gemm_f16(m.tmp, m.w("dfly2.mtp_fusion.eh_proj.weight"), m.eh, 1, kH, 2 * kH, m.st);
     cudaMemcpyAsync(m.x, hprev, kH * sizeof(float), cudaMemcpyDeviceToDevice, m.st);
     kernels::dfly2_add_mul(m.x, m.eh, m.f("dfly2.mtp_fusion.gate"), kH, m.st);
+    basalt::log::info("dfly2", "slot0 fusion done");
 
     // ---- the five draft layers
     for (int l = 0; l < (int) kNLayer; ++l) {
@@ -288,61 +295,74 @@ int Dfly2Drafter::after_window(int64_t pos0, int kept, int32_t anchor, int32_t* 
         kernels::dfly2_gemm_f16(m.act, m.w(p + "mlp.down_proj.weight"), m.dn, kBlock, kH, kFF, m.st);
         kernels::add_scaled(m.x, m.dn, nullptr, kBlock * kH, m.st);
     }
+        basalt::log::info("dfly2", "layers done");
     kernels::rms_norm_rows(m.x, m.f("dfly2.norm.weight"), m.xn, kBlock, kH, kEps, m.st);
 
     // ---- hidden correction: slot 0..7 local K/V (hidden_norm part) in the L39 context buffer's tail
     kernels::rms_norm_rows(m.xn, m.f("dfly2.hidden_correction.hidden_norm.weight"), m.hpart, kBlock, kH, kEps, m.st);
+    basalt::log::info("dfly2", "final norm done");
     kernels::dfly2_gemm_f16(m.hpart, m.w("dfly2.hidden_correction.attention.k_in.weight"), m.o, kBlock, 512, kH, m.st);
     kernels::dfly2_gemm_f16(m.hpart, m.w("dfly2.hidden_correction.attention.v_in.weight"), m.dn, kBlock, 512, kH, m.st);
     kernels::attn_qk_prepare(nullptr, m.o, m.dn, nullptr, m.f("dfly2.hidden_correction.attention.k_norm.weight"), kEps,
                              rope, m.d_pos, kBlock, 0, (int) kNKV, nullptr, m.ctxK[4], m.ctxV[4], width, m.st, 256, false, 0);
 
-    for (int j = 1; j < kBlock; ++j) {
-        const int32_t prev = (j == 1) ? anchor : drafts[(size_t) j - 2];
-        cudaMemcpyAsync(m.d_tok, &prev, sizeof(prev), cudaMemcpyHostToDevice, m.st);
-        ne->gather_dev(m.d_tok, 1, m.ebuf, m.st);
-        kernels::rms_norm_rows(m.xn + (size_t) j * kH, m.f("dfly2.hidden_correction.hidden_norm.weight"), m.inp, 1, kH, kEps, m.st);
-        kernels::rms_norm_rows(m.ebuf, m.f("dfly2.hidden_correction.embed_norm.weight"), m.inp + kH, 1, kH, kEps, m.st);
-        kernels::dfly2_gemm_f16(m.inp, m.w("dfly2.hidden_correction.attention.q_in.weight"), m.cqv, 1, 4096, 4096, m.st);
-        kernels::attn_qk_prepare(m.cqv, nullptr, nullptr, m.f("dfly2.hidden_correction.attention.q_norm.weight"), nullptr,
-                                 kEps, rope, m.d_pos + 3 * j, 1, (int) kNH, 0, m.cqo, nullptr, nullptr, 0, m.st, 256, false, 0);
-        kernels::dfly2_attn(m.cqo, m.ctxK[4], m.ctxV[4], 1, (int) width + j, (int) kNH, (int) kNKV, (int) kHD, 0, m.ac, m.st);
-        kernels::dfly2_gemm_f16(m.ac, m.w("dfly2.hidden_correction.attention.o_proj.weight"), m.o, 1, kH, 4096, m.st);
-        kernels::add_scaled(m.xn + (size_t) j * kH, m.o, nullptr, kH, m.st);
-        kernels::dfly2_gemm_f16(m.inp, m.w("dfly2.hidden_correction.gate_proj.weight"), m.gg, 1, kH, 4096, m.st);
-        kernels::dfly2_gemm_f16(m.inp, m.w("dfly2.hidden_correction.up_proj.weight"), m.uu, 1, kH, 4096, m.st);
-        kernels::swiglu_scaled(m.gg, m.uu, nullptr, nullptr, m.act, 1, kH, kH, m.st);
-        kernels::dfly2_gemm_f16(m.act, m.w("dfly2.hidden_correction.down_proj.weight"), m.dn, 1, kH, kH, m.st);
-        kernels::add_scaled(m.xn + (size_t) j * kH, m.dn, nullptr, kH, m.st);
-        cudaMemcpyAsync(m.fh + (size_t) (j - 1) * kH, m.xn + (size_t) j * kH, kH * sizeof(float), cudaMemcpyDeviceToDevice, m.st);
-    }
-
-    // ---- the target head over the 7 refined rows, argmax -> drafts; confidence head -> conf
+    const int abl = std::getenv("DFLY2_ABL") ? std::atoi(std::getenv("DFLY2_ABL")) : 0;
     const int nrows = kBlock - 1;
-    kernels::native_quantize_q8_1(m.fh, m.xq, (int) kH, nrows, m.st);
-    try {
-        if (m.head->planes()) kernels::q80p_mmvq(m.head->weights(), m.xq, m.logits, (int) kH, (int) m.n_vocab, nrows, m.st);
-        else kernels::native_mmvq(m.head->type(), m.head->weights(), m.xq, m.logits, (int) kH, (int) m.n_vocab, nrows, m.st);
-    } catch (const std::exception& e) { err = std::string("dfly2: head: ") + e.what(); return -1; }
-    const float cb = m.f("dfly2.confidence_head.proj.bias")[0];
-    kernels::dfly2_dot_f32(m.fh, m.f("dfly2.confidence_head.proj.weight"), cb, nrows, (int) kH, m.confp, m.st);
-    if (cudaStreamSynchronize(m.st) != cudaSuccess) return fail("cudaStreamSynchronize");
-    std::vector<int32_t> ids((size_t) nrows); std::vector<float> cprob((size_t) nrows);
-    std::vector<float> lg((size_t) nrows * (size_t) m.n_vocab);
-    if (cudaMemcpy(lg.data(), m.logits, lg.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return fail("logits readback");
-    for (int r = 0; r < nrows; ++r) {
-        const float* row = lg.data() + (size_t) r * (size_t) m.n_vocab;
-        int32_t best = 0; float bv = row[0];
-        for (int32_t v = 1; v < (int32_t) m.n_vocab; ++v) if (row[v] > bv) { bv = row[v]; best = v; }
-        ids[(size_t) r] = best;
+    const int want = std::min(nrows, max_drafts > 0 ? max_drafts : 0);
+    int32_t prev = anchor;
+    std::vector<float> rowbuf;
+    for (int j = 1; j <= want; ++j) {
+        basalt::log::info("dfly2", "corr j=%d prev=%d", j, (int) prev);
+        if (abl & 1) {
+            cudaMemcpyAsync(m.fh + (size_t) (j - 1) * kH, m.xn + (size_t) j * kH, kH * sizeof(float), cudaMemcpyDeviceToDevice, m.st);
+        } else {
+            cudaMemcpyAsync(m.d_tok, &prev, sizeof(prev), cudaMemcpyHostToDevice, m.st);
+            ne->gather_dev(m.d_tok, 1, m.ebuf, m.st);
+            kernels::rms_norm_rows(m.xn + (size_t) j * kH, m.f("dfly2.hidden_correction.hidden_norm.weight"), m.inp, 1, kH, kEps, m.st);
+            kernels::rms_norm_rows(m.ebuf, m.f("dfly2.hidden_correction.embed_norm.weight"), m.inp + kH, 1, kH, kEps, m.st);
+            kernels::dfly2_gemm_f16(m.inp, m.w("dfly2.hidden_correction.attention.q_in.weight"), m.cqv, 1, 4096, 4096, m.st);
+            kernels::attn_qk_prepare(m.cqv, nullptr, nullptr, m.f("dfly2.hidden_correction.attention.q_norm.weight"), nullptr,
+                                     kEps, rope, m.d_pos + 3 * j, 1, (int) kNH, 0, m.cqo, nullptr, nullptr, 0, m.st, 256, false, 0);
+            kernels::dfly2_attn(m.cqo, m.ctxK[4], m.ctxV[4], 1, (int) width + j, (int) kNH, (int) kNKV, (int) kHD, 0, m.ac, m.st);
+            kernels::dfly2_gemm_f16(m.ac, m.w("dfly2.hidden_correction.attention.o_proj.weight"), m.o, 1, kH, 4096, m.st);
+            kernels::add_scaled(m.xn + (size_t) j * kH, m.o, nullptr, kH, m.st);
+            kernels::dfly2_gemm_f16(m.inp, m.w("dfly2.hidden_correction.gate_proj.weight"), m.gg, 1, kH, 4096, m.st);
+            kernels::dfly2_gemm_f16(m.inp, m.w("dfly2.hidden_correction.up_proj.weight"), m.uu, 1, kH, 4096, m.st);
+            kernels::swiglu_scaled(m.gg, m.uu, nullptr, nullptr, m.act, 1, kH, kH, m.st);
+            kernels::dfly2_gemm_f16(m.act, m.w("dfly2.hidden_correction.down_proj.weight"), m.dn, 1, kH, kH, m.st);
+            kernels::add_scaled(m.xn + (size_t) j * kH, m.dn, nullptr, kH, m.st);
+            cudaMemcpyAsync(m.fh + (size_t) (j - 1) * kH, m.xn + (size_t) j * kH, kH * sizeof(float), cudaMemcpyDeviceToDevice, m.st);
+        }
+        // the target head for this slot: the drafter's own previous prediction feeds the next correction step
+        kernels::native_quantize_q8_1(m.fh + (size_t) (j - 1) * kH, m.xq, (int) kH, 1, m.st);
+        try {
+            if (m.head->planes()) kernels::q80p_mmvq(m.head->weights(), m.xq, m.logits, (int) kH, (int) m.n_vocab, 1, m.st);
+            else kernels::native_mmvq(m.head->type(), m.head->weights(), m.xq, m.logits, (int) kH, (int) m.n_vocab, 1, m.st);
+        } catch (const std::exception& e) { err = std::string("dfly2: head: ") + e.what(); return -1; }
+        if (cudaStreamSynchronize(m.st) != cudaSuccess) return fail("cudaStreamSynchronize");
+        rowbuf.resize((size_t) m.n_vocab);
+        if (cudaMemcpy(rowbuf.data(), m.logits, rowbuf.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return fail("logits readback");
+        int32_t best = 0; float bv = rowbuf[0];
+        for (int32_t v = 1; v < (int32_t) m.n_vocab; ++v) if (rowbuf[v] > bv) { bv = rowbuf[v]; best = v; }
+        drafts[j - 1] = best;
+        basalt::log::info("dfly2", "draft %d = %d", j - 1, best);
+        prev = best;
     }
-    float cl[8];
-    cudaMemcpy(cl, m.confp, nrows * sizeof(float), cudaMemcpyDeviceToHost);
-    for (int r = 0; r < nrows; ++r) cprob[(size_t) r] = 1.0f / (1.0f + std::exp(-cl[r]));
-    const int out_n = std::min(nrows, max_drafts);
-    for (int i = 0; i < out_n; ++i) { drafts[i] = ids[(size_t) i]; if (conf) conf[i] = cprob[(size_t) i]; }
+    if (conf != nullptr && want > 0) {
+        const float cb = m.conf_bias;
+        kernels::dfly2_dot_f32(m.fh, m.f("dfly2.confidence_head.proj.weight"), cb, want, (int) kH, m.confp, m.st);
+        basalt::log::info("dfly2", "conf dot launched (cb=%f)", (double) cb);
+        if (cudaStreamSynchronize(m.st) != cudaSuccess) return fail("cudaStreamSynchronize");
+        float cl[8];        basalt::log::info("dfly2", "conf sync ok");
+
+        cudaMemcpy(cl, m.confp, (size_t) want * sizeof(float), cudaMemcpyDeviceToHost);
+        basalt::log::info("dfly2", "conf memcpy ok");
+        for (int r = 0; r < want; ++r) conf[r] = 1.0f / (1.0f + std::exp(-cl[r]));
+    }
     cudaMemcpyAsync(m.last_hidden, hidden + (size_t) (kept - 1) * (size_t) kH, kH * sizeof(float), cudaMemcpyDeviceToDevice, m.st);
-    return out_n;
+    basalt::log::info("dfly2", "persist last_hidden");
+    basalt::log::info("dfly2", "after_window returning %d", want);
+    return want;
 }
 
 }  // namespace basalt::core

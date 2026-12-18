@@ -275,6 +275,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
                     err = "verify: the DFly2 selection snapshot failed";
                     return false;
                 }
+                basalt::log::info("dfly2", "sel snapshot layer %d n=%d cap=%lld", (int) l, n, (long long) v_.cap_);
                 break;
             }
     }
