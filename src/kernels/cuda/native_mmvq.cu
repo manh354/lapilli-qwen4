@@ -1328,10 +1328,10 @@ int device_sms() {
 __device__ __forceinline__ void load_q80_qs_pair(const Q80Block* b, int kqs, uintptr_t wend, int& v0, int& v1) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(b->qs + 4 * kqs);
     const uint32_t* w2p = reinterpret_cast<const uint32_t*>(a & ~uintptr_t(3));
-    const uint32_t w0 = __ldg(w2p), w1 = __ldg(w2p + 1);
+    const uint32_t w0 = __ldcs(w2p), w1 = __ldcs(w2p + 1);
     const unsigned sh = (unsigned) (a & 3u) << 3;
     uint32_t w2 = 0;
-    if (sh != 0 && a + 12 <= wend) w2 = __ldg(w2p + 2);
+    if (sh != 0 && a + 12 <= wend) w2 = __ldcs(w2p + 2);
     v0 = (int) __funnelshift_r(w0, w1, sh);
     v1 = (int) __funnelshift_r(w1, w2, sh);
 }
