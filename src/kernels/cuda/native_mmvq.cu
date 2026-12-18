@@ -953,16 +953,16 @@ struct Q5KTraits {
         r.bq8_offset = 2 * ((iqs / 2) / 4);
         const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
         const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * ((iqs / 2) % 4));
-        r.vl[0] = ql[0];
-        r.vl[1] = ql[4];
-        r.vh[0] = qh[0] >> r.bq8_offset;
-        r.vh[1] = qh[4] >> r.bq8_offset;
+        r.vl[0] = (int) __ldcs((const unsigned int*) &ql[0]);
+        r.vl[1] = (int) __ldcs((const unsigned int*) &ql[4]);
+        r.vh[0] = (int) __ldcs((const unsigned int*) &qh[0]) >> r.bq8_offset;
+        r.vh[1] = (int) __ldcs((const unsigned int*) &qh[4]) >> r.bq8_offset;
         const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
         const int j = r.bq8_offset / 2;
         const int jm = j & 1;
-        const uint32_t s0 = scales[jm];
-        const uint32_t s2 = scales[jm + 2];
-        const uint32_t s4 = scales[jm + 4];
+        const uint32_t s0 = __ldcs((const unsigned short*) &scales[jm]);
+        const uint32_t s2 = __ldcs((const unsigned short*) &scales[jm + 2]);
+        const uint32_t s4 = __ldcs((const unsigned short*) &scales[jm + 4]);
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
         r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
@@ -992,14 +992,14 @@ struct Q4KTraits {
         W r;
         r.bq8_offset = 2 * ((iqs / 2) / 4);
         const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
-        r.v[0] = ql[0];
-        r.v[1] = ql[4];
+        r.v[0] = (int) __ldcs((const unsigned int*) &ql[0]);
+        r.v[1] = (int) __ldcs((const unsigned int*) &ql[4]);
         const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
         const int j = r.bq8_offset / 2;
         const int jm = j & 1;
-        const uint32_t s0 = scales[jm];
-        const uint32_t s2 = scales[jm + 2];
-        const uint32_t s4 = scales[jm + 4];
+        const uint32_t s0 = __ldcs((const unsigned short*) &scales[jm]);
+        const uint32_t s2 = __ldcs((const unsigned short*) &scales[jm + 2]);
+        const uint32_t s4 = __ldcs((const unsigned short*) &scales[jm + 4]);
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
         r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
         r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
@@ -1113,7 +1113,7 @@ struct IQ4XSTraits {
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup(reinterpret_cast<const int*>(w->qs)[iqs + j]);
+        for (int j = 0; j < 4; ++j) r.v[j] = iq4_table_lookup((int) __ldcs((const unsigned int*) &reinterpret_cast<const int*>(w->qs)[iqs + j]));
         r.ls = ((w->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0f) | (((w->scales_h >> (iqs / 2)) & 0x03) << 4);
         r.dw = __half2float(w->d);
         return r;
@@ -1211,6 +1211,50 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
             tmp[j][i] = warp_sum(tmp[j][i]);
             if (threadIdx.x == i && row0 + i < n_out) y[std::size_t(j) * n_out + row0 + i] = tmp[j][i];
         }
+    }
+}
+
+// ---------------------------------------------------------------- 1-warp-per-row exact multi-column kernel
+// Same per-lane / virtual-warp order as native_mmvq_multi_kernel (the exact layout): the generic kernel's four warps
+// v = 0..3 own kbx = v * (WARP / F::T) + lane / F::T (+ step F::BPI).  Here one warp walks v = 0..3 in ascending order,
+// folds them in that order (the partial[] fold) and runs warp_sum: bitwise identical to the generic kernel.
+// No shared memory, no __syncthreads(), NW rows a CTA; x stays in L1.
+constexpr int MMVQ_WARP_ROWS = 4;
+template<typename F, int NCOLS, int NW = MMVQ_WARP_ROWS, int MINB = (NCOLS <= 4 ? 8 : 6)>
+__launch_bounds__(NW * WARP, MINB)
+__global__ void native_mmvq_warp_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x), warp = int(threadIdx.y);
+    const int row = int(blockIdx.x) * NW + warp;
+    if (row >= n_out) return;
+    pdl_wait();
+    constexpr int BPW = WARP / F::T;
+    const int bpr = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(lane);
+    const int lb = lane / F::T;
+    const typename F::Block* wrow = w + std::size_t(row) * bpr;
+    float total[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) total[j] = 0.0f;
+#pragma unroll
+    for (int v = 0; v < WARPS; ++v) {
+        float sv[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) sv[j] = 0.0f;
+        for (int kbx = v * BPW + lb; kbx < bpr; kbx += F::BPI) {
+            const int kby = kbx * F::KBY;
+            const typename F::W wv = F::load(wrow + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) sv[j] += F::apply(wv, x + std::size_t(j) * x_stride + kby, kqs);
+        }
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) total[j] = (v == 0) ? sv[j] : (total[j] + sv[j]);
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float tt = warp_sum(total[j]);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = tt;
     }
 }
 
@@ -1566,6 +1610,14 @@ static int q80_staged_min_cols() {
     return v;
 }
 
+static bool mmvq_warp_on() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_MMVQ_WARP");
+        return (e != nullptr && e[0] == '1') ? 1 : 0;
+    }();
+    return v == 1;
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1588,6 +1640,13 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     if constexpr (std::is_same_v<F, IQ4XSTraits>) {
         if (launch_iq4_xs_n2048<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
+    if (mmvq_warp_on() && n_in % F::DIV == 0 &&
+        (std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits> || std::is_same_v<F, Q6KTraits> ||
+         std::is_same_v<F, IQ4XSTraits>)) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + MMVQ_WARP_ROWS - 1) / MMVQ_WARP_ROWS);
+        launch_pdl(native_mmvq_warp_kernel<F, NCOLS>, dim3(blocks), dim3(WARP, MMVQ_WARP_ROWS), 0, s, w, x, y, n_in, n_out);
+        return;
     }
     const dim3 threads(WARP, WARPS);
     const int bpr = n_in / F::DIV;
