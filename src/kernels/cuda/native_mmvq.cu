@@ -1391,6 +1391,17 @@ __global__ void native_q8_0_staged_kernel(const Q80Block* __restrict__ w,
     }
 }
 
+// The 4096-wide staged instantiations hold 36 KB of shared memory a block: 2 blocks/SM need the larger Volta carveout.
+template<int NCOLS, int NB, int NW>
+static void q8_0_staged_setup() {
+    static const bool once = [] {
+        (void) cudaFuncSetAttribute(native_q8_0_staged_kernel<NCOLS, NB, NW>,
+                                    cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+        return true;
+    }();
+    (void) once;
+}
+
 template<int NCOLS>
 bool launch_q8_0_staged(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     if (n_out < 128) return false;
@@ -1400,18 +1411,18 @@ bool launch_q8_0_staged(const void* weights, const void* x_q8_1, float* y, int n
         constexpr int NW = 8;
         const dim3 grid(unsigned((n_out + NW - 1) / NW)), threads(WARP, NW);
         switch (n_in) {
-        case 512:  launch_pdl(native_q8_0_staged_kernel<NCOLS, 16,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
-        case 2048: launch_pdl(native_q8_0_staged_kernel<NCOLS, 64,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
-        case 4096: launch_pdl(native_q8_0_staged_kernel<NCOLS, 128, NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 512:  q8_0_staged_setup<NCOLS, 16,  NW>(), launch_pdl(native_q8_0_staged_kernel<NCOLS, 16,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 2048: q8_0_staged_setup<NCOLS, 64,  NW>(), launch_pdl(native_q8_0_staged_kernel<NCOLS, 64,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 4096: q8_0_staged_setup<NCOLS, 128, NW>(), launch_pdl(native_q8_0_staged_kernel<NCOLS, 128, NW>, grid, threads, 0, s, w, x, y, n_out); return true;
         default: return false;
         }
     } else {
         constexpr int NW = 4;
         const dim3 grid(unsigned((n_out + NW - 1) / NW)), threads(WARP, NW);
         switch (n_in) {
-        case 512:  launch_pdl(native_q8_0_staged_kernel<NCOLS, 16,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
-        case 2048: launch_pdl(native_q8_0_staged_kernel<NCOLS, 64,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
-        case 4096: launch_pdl(native_q8_0_staged_kernel<NCOLS, 128, NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 512:  q8_0_staged_setup<NCOLS, 16,  NW>(), launch_pdl(native_q8_0_staged_kernel<NCOLS, 16,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 2048: q8_0_staged_setup<NCOLS, 64,  NW>(), launch_pdl(native_q8_0_staged_kernel<NCOLS, 64,  NW>, grid, threads, 0, s, w, x, y, n_out); return true;
+        case 4096: q8_0_staged_setup<NCOLS, 128, NW>(), launch_pdl(native_q8_0_staged_kernel<NCOLS, 128, NW>, grid, threads, 0, s, w, x, y, n_out); return true;
         default: return false;
         }
     }
