@@ -317,6 +317,11 @@ bool moe_route_window(const WeightTable& tables, const ModelGeometry& g, int64_t
     const LayerView v(tables, layer);
     const WeightRef* w_router = v.get("ffn_gate_inp.weight");
     if (w_router == nullptr) { err = v.name("ffn_gate_inp.weight") + " is missing"; return false; }
+    // Qwen4's router: BF16 logits GEMV + 256-expert top-8 in one launch (bit-identical to the pair below);
+    // BASALT_ROUTER_FUSED=0 or another shape keeps the two calls.
+    if (g.n_embd == 2048 && g.n_expert == 256 && k == 8 && n >= 2 && n <= 8 &&
+        bf16_router_256(x, (const uint16_t*) w_router->data, n, (int) k, logits, ids, weights, stream))
+        return true;
     bf16_gemv_fp32_mmvf_cols(x, (const uint16_t*) w_router->data, logits, g.n_embd, g.n_expert, n, stream);
     router_top10(logits, n, (int) g.n_expert, (int) k, ids, weights, stream);
     return true;

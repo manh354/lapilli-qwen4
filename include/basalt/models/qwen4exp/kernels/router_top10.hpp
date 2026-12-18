@@ -17,5 +17,11 @@ namespace basalt::kernels {
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream);
 
+// Qwen4's fused verify-window router: n_embd 2048 BF16 weights, n_expert 256, k 8, 2..8 tokens.  The logits GEMV and
+// the top-k run in one launch (bit-identical to bf16_gemv_fp32_mmvf_cols + router_top10).  Returns false without doing
+// anything when BASALT_ROUTER_FUSED=0 or the shape is not Qwen4's; the caller then runs the two calls itself.
+bool bf16_router_256(const float* x, const uint16_t* w, int n_tokens, int k, float* logits, int* ids, float* weights,
+                     void* stream);
+
 
 }  // namespace basalt::kernels

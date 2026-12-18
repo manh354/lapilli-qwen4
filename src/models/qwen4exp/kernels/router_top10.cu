@@ -45,6 +45,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include "basalt/kernels/bf16_bits.hpp"
 #include "basalt/log.hpp"
 
 namespace basalt::kernels {
@@ -176,10 +177,9 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
 // One warp per token, registers only: 256 experts (8 values a lane) with k == 8.  The same arithmetic as
 // router_top10_kernel: FP64 exponentials and sums in ascending expert order, ties by the lower expert index, and the
 // clamped renormalisation in FP64; every reduction is a warp shuffle instead of the block barriers.
-__global__ void __launch_bounds__(32) router_256_kernel(const float* __restrict__ logits, int k, int* __restrict__ ids,
-                                                         float* __restrict__ weights) {
-    const int lane = threadIdx.x;
-    const float* l = logits + (size_t) blockIdx.x * 256;
+__device__ __forceinline__ void router_256_body(const float* __restrict__ l, int k, int* __restrict__ out_ids,
+                                                float* __restrict__ out_w, double* s_ex, int* s_ids, float* s_w) {
+    const int lane = threadIdx.x & 31;
     float x[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) x[i] = l[lane + 32 * i];
@@ -188,7 +188,6 @@ __global__ void __launch_bounds__(32) router_256_kernel(const float* __restrict_
     for (int i = 1; i < 8; ++i) mx = fmaxf(mx, x[i]);
 #pragma unroll
     for (int off = 16; off; off >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, off, 32));
-    __shared__ double s_ex[256];
 #pragma unroll
     for (int i = 0; i < 8; ++i) s_ex[lane + 32 * i] = exp((double) x[i] - (double) mx);
     __syncwarp();
@@ -200,8 +199,6 @@ __global__ void __launch_bounds__(32) router_256_kernel(const float* __restrict_
     float p[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) p[i] = (float) (s_ex[lane + 32 * i] * inv);
-    __shared__ int s_ids[10];
-    __shared__ float s_w[10];
     unsigned taken = 0u;   // bit i: this lane's expert lane + 32 i is already selected
     for (int rank = 0; rank < k; ++rank) {
         float best = -INFINITY;
@@ -228,13 +225,92 @@ __global__ void __launch_bounds__(32) router_256_kernel(const float* __restrict_
         double s = 0.0;
         for (int i = 0; i < k; ++i) s += (double) s_w[i];
         const double sc = fmax(s, 6.103515625e-05);
-        int* const out_ids = ids + (size_t) blockIdx.x * k;
-        float* const out_w = weights + (size_t) blockIdx.x * k;
         for (int i = 0; i < k; ++i) {
             out_ids[i] = s_ids[i];
             out_w[i] = (float) ((double) s_w[i] / sc);
         }
     }
+}
+
+__global__ void __launch_bounds__(32) router_256_kernel(const float* __restrict__ logits, int k, int* __restrict__ ids,
+                                                         float* __restrict__ weights) {
+    __shared__ double s_ex[256];
+    __shared__ int s_ids[10];
+    __shared__ float s_w[10];
+    router_256_body(logits + (size_t) blockIdx.x * 256, k, ids + (size_t) blockIdx.x * k,
+                    weights + (size_t) blockIdx.x * k, s_ex, s_ids, s_w);
+}
+
+__device__ __forceinline__ float rt_mmvf_warp_sum(float value) {
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        value += __shfl_xor_sync(0xffffffffu, value, offset, 32);
+    return value;
+}
+
+// Qwen4's verify-window router in ONE launch: 256 CTAs (one an expert row, 256 threads) produce the logits with the
+// exact arithmetic of bf16_f32_mmvf_multi_it_kernel<256, NT, 4> (n_in = 2048), and the last CTA to finish sends one
+// warp per token through router_256_body.  Logits, ids and weights are bit-identical to the separate GEMV + router pair.
+__device__ unsigned int g_bf16_router_done = 0;
+
+template<int NT>
+__global__ void __launch_bounds__(256) bf16_router_256_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                                             float* __restrict__ logits, int* __restrict__ ids,
+                                                             float* __restrict__ weights, int n_tok, int k) {
+    constexpr int BLOCK = 256, IT = 4, NIN = 2048;
+    const int t = threadIdx.x;
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(w + (size_t) blockIdx.x * NIN);
+    uint32_t wv[IT];
+#pragma unroll
+    for (int i = 0; i < IT; ++i) wv[i] = weights2[t + i * BLOCK];
+    __shared__ float partials[NT][32];
+    float acc[NT];
+#pragma unroll
+    for (int kk = 0; kk < NT; ++kk) acc[kk] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < IT; ++i) {
+        const int pair = t + i * BLOCK;
+        const float w0 = f32_from_bf16((uint16_t) wv[i]), w1 = f32_from_bf16((uint16_t) (wv[i] >> 16));
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk) {
+            if (kk < n_tok) {
+                const float2 input = reinterpret_cast<const float2*>(x + (size_t) kk * NIN)[pair];
+                acc[kk] = __fmaf_rn(w0, input.x, acc[kk]);
+                acc[kk] = __fmaf_rn(w1, input.y, acc[kk]);
+            }
+        }
+    }
+#pragma unroll
+    for (int kk = 0; kk < NT; ++kk) acc[kk] = rt_mmvf_warp_sum(acc[kk]);
+    if ((t & 31) == 0)
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk) partials[kk][t / 32] = acc[kk];
+    __syncthreads();
+    if (t < 32)
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk) acc[kk] = rt_mmvf_warp_sum(t < (BLOCK / 32) ? partials[kk][t] : 0.0f);
+    __shared__ int s_last;
+    if (t == 0) {
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk)
+            if (kk < n_tok) logits[(size_t) kk * 256 + blockIdx.x] = acc[kk];
+        __threadfence();
+        if (atomicAdd(&g_bf16_router_done, 1u) == 255u) {
+            atomicExch(&g_bf16_router_done, 0u);
+            s_last = 1;
+        } else {
+            s_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!s_last) return;
+    const int warp = t >> 5;
+    if (warp >= n_tok || warp >= NT) return;
+    __shared__ double s_ex[NT][256];
+    __shared__ int s_ids[NT][10];
+    __shared__ float s_w[NT][10];
+    router_256_body(logits + (size_t) warp * 256, k, ids + (size_t) warp * k, weights + (size_t) warp * k,
+                    s_ex[warp], s_ids[warp], s_w[warp]);
 }
 }  // namespace
 
@@ -287,6 +363,34 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
             std::exit(1);
         }
     }
+}
+
+bool bf16_router_256(const float* x, const uint16_t* w, int n_tokens, int k, float* logits, int* ids, float* weights,
+                     void* stream) {
+    if (const char* e = std::getenv("BASALT_ROUTER_FUSED")) {
+        if (e[0] == '0') return false;
+    }
+    if (n_tokens < 2 || n_tokens > 8 || k != 8 || x == nullptr || w == nullptr || logits == nullptr || ids == nullptr ||
+        weights == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
+        return false;
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (n_tokens <= 4)
+        bf16_router_256_kernel<4><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+    else
+        bf16_router_256_kernel<8><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "bf16_router_256 launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (stream == nullptr) {
+        const cudaError_t s = cudaDeviceSynchronize();
+        if (s != cudaSuccess) {
+            basalt::log::error("basalt", "bf16_router_256: %s", cudaGetErrorString(s));
+            std::exit(1);
+        }
+    }
+    return true;
 }
 
 }  // namespace basalt::kernels
