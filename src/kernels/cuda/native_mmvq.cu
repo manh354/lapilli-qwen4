@@ -1301,6 +1301,51 @@ __global__ void native_mmvq_warp_kernel(const typename F::Block* __restrict__ w,
     }
 }
 
+// ---------------------------------------------------------------- Q5_K/Q4_K at n_in 2048: one warp per row, 8 warps a CTA,
+// double-buffered weight loads.  n_in == 2048 => bpr == 8 == 4 * (WARP / F::T): each lane has exactly one block per
+// virtual warp v = 0..3 (kbx = 2 v + lane / F::T) and the exact layout's arithmetic is the ascending fold
+// total += apply(load(kbx)) for v = 0..3 followed by warp_sum.  Prefetch v+1's unpacked W before applying v.
+template<typename F, int NCOLS, int NW = 8, int MINB = 4>
+__launch_bounds__(NW * WARP, MINB)
+__global__ void native_mmvq_warp2_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                         float* __restrict__ y, int n_in, int n_out) {
+    const int lane = int(threadIdx.x), warp = int(threadIdx.y);
+    const int row = int(blockIdx.x) * NW + warp;
+    if (row >= n_out) return;
+    pdl_wait();
+    const int bpr = n_in / F::DIV;            // 8
+    const int x_stride = n_in / Q8K;
+    const int kqs = F::kqs(lane);
+    const int lb = lane / F::T;               // 0 | 1
+    const typename F::Block* wrow = w + std::size_t(row) * bpr;
+    float total[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) total[j] = 0.0f;
+    typename F::W wc = F::load(wrow + lb, kqs);
+#pragma unroll 1
+    for (int v = 0; v < 4; ++v) {
+        typename F::W wn;
+        if (v < 3) wn = F::load(wrow + (v + 1) * 2 + lb, kqs);
+        const int kby = (v * 2 + lb) * F::KBY;
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) total[j] += F::apply(wc, x + std::size_t(j) * x_stride + kby, kqs);
+        if (v < 3) wc = wn;
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        const float tt = warp_sum(total[j]);
+        if (lane == 0) y[std::size_t(j) * n_out + row] = tt;
+    }
+}
+
+static bool mmvq_w2_on() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_MMVQ_W2");
+        return (e != nullptr && e[0] == '0') ? 0 : 1;   // default on; =0 restores the old layout
+    }();
+    return v == 1;
+}
+
 // ---------------------------------------------------------------- Q6_K columns on short rows (exact layout)
 // With few blocks per row the exact layout's one-row block does little work per launch slot and its threads reload the
 // columns' q8_1 words for every row.  Here a block stages the columns once, per lane as {u0, u1, d8_0, d8_1} (the words
@@ -1677,6 +1722,13 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     if constexpr (std::is_same_v<F, IQ4XSTraits>) {
         if (launch_iq4_xs_n2048<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
+    if constexpr (std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits>) {
+        if (mmvq_w2_on() && n_in == 2048 && (n_out % 8) == 0) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);
+            launch_pdl(native_mmvq_warp2_kernel<F, NCOLS>, dim3(blocks), dim3(WARP, 8), 0, s, w, x, y, n_in, n_out);
+            return;
+        }
     }
     {
         static const bool exact_env = [] {
