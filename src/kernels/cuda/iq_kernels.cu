@@ -3381,15 +3381,15 @@ bool gu_u5_launch(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, 
 }
 
 template<int TG>
-void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
+bool launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
-               float* gate, float* up, bool allow_mma) {
+               float* gate, float* up, bool allow_mma, block_q8_1* hq, bool allow_sw_fuse, int64_t sw_gy) {
     if constexpr (TG == 18) {
         if (allow_mma && (g_gu_mma == 1 || (g_gu_mma == 2 && t_gu_mma_hint)) && !g_old_kernels && gu_mma_usable(L)) {
             const dim3 gm((unsigned) (2 * L.n_ff / kGmRows), grid.y);
             native_gu_mma_kernel<<<gm, 256, gu_mma_smem(L.n_embd), s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L,
                                                                          gate, up);
-            return;
+            return false;
         }
     }
     if constexpr (kGu2<TG>) {
@@ -3399,14 +3399,19 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                 constexpr int ROWS = 128 / 32;
                 const dim3 g1s((unsigned) ((2 * L.n_ff + ROWS - 1) / ROWS), grid.y);
                 native_gu1s_kernel<TG, TG, 64><<<g1s, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-                return;
+                return false;
             }
         }
         // default: 1-row-per-warp Fmt2 gate/up kernel (BASALT_GU1=0 -> native_gu2_kernel)
         if (allow_mma && gu1_requested() && !g_old_kernels && gu2_usable(L, 64)) {
+            if (allow_sw_fuse && gu1_sw_requested() && L.n_ff % 32 == 0 && sw_gy < 64) {   // BASALT_GU1_SW: swiglu+q8_1 fused (T<8; the T=8 window is marginally faster on the old gu1 grid)
+                const dim3 gsw((unsigned) (L.n_ff / 32), (unsigned) sw_gy);   // one block-row per possible group: cap_entries (not the clamped gy), so every block owns one group
+                native_gu1_swiglu_kernel<TG, 64><<<gsw, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, hq);
+                return true;
+            }
             const dim3 g1((unsigned) ((2 * L.n_ff + GU1_ROWS - 1) / GU1_ROWS), grid.y);
             native_gu1_kernel<TG, TG, 64><<<g1, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-            return;
+            return false;
         }
     }
     if constexpr (kGu2Q2<TG>) {
@@ -3415,7 +3420,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             if (gu2_usable(L, 64)) native_gu2_kernel<TG, TG, 64><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else if (gu2_usable(L)) native_gu2_kernel<TG><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else native_gu2_kernel<TG, TG, 160><<<g2, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-            return;
+            return false;
         }
     }
     const size_t sx_bytes = (size_t) kGuStageT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
@@ -3425,7 +3430,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         if constexpr (kStageIqGrid<TG>) {
             if (!g_stage_grid) {
                 native_gu_multi_sx_kernel<TG, false><<<grid, 256, sx_bytes, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-                return;
+                return false;
             }
         }
         native_gu_multi_sx_kernel<TG><<<grid, 256, sx_bytes, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -3436,7 +3441,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                 native_gu_multi_kernel<TG, false, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             else
                 native_gu_multi_kernel<TG, false><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-            return;
+            return false;
         }
         if (exp_lb_level() == 2)
             native_gu_multi_kernel<TG, kStageIqGrid<TG>, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
@@ -3446,7 +3451,9 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
         native_gu_multi_kernel<TG, kStageIqGrid<TG>, 4><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (gu_u5_launch<TG>(grid, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up)) {}   // BASALT_GU_U5
     else native_gu_multi_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+    return false;
 }
+
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
 // through its generic path (not the n_ff 640 paths).
@@ -3712,6 +3719,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
     int64_t gy = (v1 || grid_groups <= 0 || grid_groups > cap_groups) ? cap_groups : grid_groups;
     if (chain && grid_groups <= 0 && g_dec_gy > 0 && gy > g_dec_gy) gy = g_dec_gy;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) gy);
+    const bool allow_sw_fuse = !CLAMP && g_exp_phase == 0;   // the fused gu1+swiglu path (BASALT_GU1_SW)
+    bool sw_fused = false;
     if (g_exp_phase != 2) {
     if (L.up_type != L.gu_type) {   // a mixed layer: the gu2 rows only
         if (v1 || !g_gu2 || g_old_kernels || !gu2_usable(L)) {
@@ -3729,7 +3738,7 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         }
     } else
     switch (L.gu_type) {
-#define GU_CASE(T) case T: launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1); break;
+#define GU_CASE(T) case T: sw_fused = launch_gu<T>(ggu, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up, !v1, hq, allow_sw_fuse, cap_entries); break;
         GU_FMTS(GU_CASE)
 #undef GU_CASE
         default: basalt::log::error("basalt", "native_expert_grouped: gate/up type %d", L.gu_type); std::exit(1);
@@ -3744,6 +3753,8 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
         else
             swiglu_clamp_q8_1_entries_kernel<false><<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(
                 gate, up, grp_start, n_groups, (int) L.n_ff, limit, hq);
+    } else if (sw_fused) {
+        // native_gu1_swiglu_kernel wrote hq
     } else if (sw_v1) {
         swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, nh);
         quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);

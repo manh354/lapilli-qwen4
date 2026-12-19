@@ -456,6 +456,40 @@ __device__ __forceinline__ void rows1(const uint8_t* row, int r, int e, int n, c
     }
 }
 
+// rows1 with the result left in the caller's array (all lanes hold the warp_sum value) instead of stored into gate/up:
+// the gu1+swiglu fused kernel keeps one row's gate and up dot and applies the SwiGLU itself.
+template<int TY, int NC, int KC>
+__device__ __forceinline__ void rows1_reg(const uint8_t* row, int e, int n, const int32_t* __restrict__ ent_tok,
+                                          const block_q8_1* __restrict__ xq, float* __restrict__ out,
+                                          const uint32_t* grid, int lane) {
+    using F = Fmt2<TY>;
+    static_assert(KC == 64, "rows1_reg: 2048-value rows only");
+    int xoff[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) xoff[c] = ent_tok[e + min(c, n - 1)] * KC;
+    float s[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+#pragma unroll 1
+    for (int it = 0; it < KC / 32; ++it) {
+        const int k = lane + 32 * it;
+        const typename F::W w = F::load(row, k, grid);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            if (c < n) {
+                float d, f;
+                F::apply(w, xq + xoff[c] + k, d, f);
+                s[c] = __fmaf_rn(d, f, s[c]);
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        if (c < n) s[c] = warp_sum(s[c]);
+        out[c] = s[c];
+    }
+}
+
 template<int TY, int KC = 64>
 __device__ __forceinline__ void pair1(const uint8_t* blob, int row, int e0, int e1, const int32_t* __restrict__ ent_tok,
                                       const block_q8_1* __restrict__ xq, const NativeExpertLayout& L,
@@ -798,6 +832,74 @@ inline bool gu1_requested() {
     // default ON (1-row/warp Fmt2 kernel); BASALT_GU1=0 falls back to native_gu2_kernel
     static const int v = [] {
         const char* e = std::getenv("BASALT_GU1");
+        return (e != nullptr && e[0] == '0') ? 0 : 1;
+    }();
+    return v == 1;
+}
+
+// The one-row-per-warp gate/up kernel fused with the SwiGLU + q8_1 quantization pass: blockIdx.x owns the 32
+// consecutive n_ff rows of one q8_1 block (8 warps x 4 passes), blockIdx.y owns the groups.  After the 32 rows are
+// done, warp w < n writes the q8_1 block of entry e + w straight from shared memory.  Same rows1 arithmetic order
+// and the same __fmul_rn(g/(1+__expf(-g)), u) + q8_1_store as native_gu1_kernel + swiglu_q8_1_entries_pdl_kernel.
+template<int TG, int KC = 64, int MINB = 4>
+__global__ void __launch_bounds__(256, MINB)
+native_gu1_swiglu_kernel(const unsigned long long* __restrict__ grp_ptr,
+                        const int32_t* __restrict__ grp_start,
+                        const int32_t* __restrict__ n_groups,
+                        const int32_t* __restrict__ ent_tok,
+                        const block_q8_1* __restrict__ xq,
+                        NativeExpertLayout L,
+                        block_q8_1* __restrict__ hq) {
+    basalt::kernels::pdl_launch_dependents();
+    const int ng = *n_groups;
+    if ((int) blockIdx.y >= ng) return;
+    __shared__ alignas(16) uint32_t s_grid_buf[gu2::Fmt2<TG>::kGridWords];
+    __shared__ float sh_h[3][32];
+    const uint32_t* s_grid = gu2::stage_grid<TG>(s_grid_buf, threadIdx.x);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r0 = blockIdx.x * 32;
+    for (int g = blockIdx.y; g < ng; g += gridDim.y) {
+        const uint8_t* blob = (const uint8_t*) grp_ptr[g];
+        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        for (int e = e0; e < e1;) {
+            const int n = e1 - e < 3 ? e1 - e : 3;
+#pragma unroll 1
+            for (int i = 0; i < 4; ++i) {
+                const int ri = warp + 8 * i;
+                const int r = r0 + ri;
+                const uint8_t* wg = blob + (size_t) r * L.gu_row;
+                const uint8_t* wu = blob + L.up_off + (size_t) r * L.up_row;
+                float gv[3], uv[3];
+                if (n == 1) {
+                    gu2::rows1_reg<TG, 1, KC>(wg, e, 1, ent_tok, xq, gv, s_grid, lane);
+                    gu2::rows1_reg<TG, 1, KC>(wu, e, 1, ent_tok, xq, uv, s_grid, lane);
+                } else if (n == 2) {
+                    gu2::rows1_reg<TG, 2, KC>(wg, e, 2, ent_tok, xq, gv, s_grid, lane);
+                    gu2::rows1_reg<TG, 2, KC>(wu, e, 2, ent_tok, xq, uv, s_grid, lane);
+                } else {
+                    gu2::rows1_reg<TG, 3, KC>(wg, e, 3, ent_tok, xq, gv, s_grid, lane);
+                    gu2::rows1_reg<TG, 3, KC>(wu, e, 3, ent_tok, xq, uv, s_grid, lane);
+                }
+                if (lane == 0) {
+#pragma unroll
+                    for (int c = 0; c < 3; ++c)
+                        if (c < n) sh_h[c][ri] = __fmul_rn(gv[c] / (1.0f + __expf(-gv[c])), uv[c]);
+                }
+            }
+            __syncthreads();
+            if (warp < n) {
+                const long long idx = (long long) (e + warp) * L.n_ff + r0 + lane;
+                q8_1_store(sh_h[warp][lane], hq, idx);
+            }
+            __syncthreads();
+            e += n;
+        }
+    }
+}
+
+inline bool gu1_sw_requested() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_GU1_SW");
         return (e != nullptr && e[0] == '0') ? 0 : 1;
     }();
     return v == 1;
