@@ -232,13 +232,68 @@ __device__ __forceinline__ void router_256_body(const float* __restrict__ l, int
     }
 }
 
+// Fast top-8: exp is monotonic, so rank by the float logits; only the 8 winners need exp(double), eight in
+// parallel (one per lane).  The softmax denominator cancels in the top-8 renormalisation: w_i = e_i / sum_top8(e_j).
+// The 2^-14 clamp cannot trigger (top-8 sum >= 8/256).  Same order as router_256_body; the weights differ by at most
+// ~1 ULP (the old path truncated p_i to float and renormalised those).
+__device__ __forceinline__ void router_256_body_fast(const float* __restrict__ l, int* __restrict__ out_ids,
+                                                     float* __restrict__ out_w) {
+    const int lane = threadIdx.x & 31;
+    float x[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) x[i] = l[lane + 32 * i];
+    unsigned taken = 0u;
+    float mx = -INFINITY, sel_x = -INFINITY;
+    int sel_e = 256;
+    for (int rank = 0; rank < 8; ++rank) {
+        float best = -INFINITY;
+        int expert = 256;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = (taken >> i & 1u) ? -INFINITY : x[i];
+            if (v > best || (v == best && lane + 32 * i < expert)) { best = v; expert = lane + 32 * i; }
+        }
+#pragma unroll
+        for (int off = 16; off; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, off, 32);
+            const int oe = __shfl_xor_sync(0xffffffffu, expert, off, 32);
+            if (ov > best || (ov == best && oe < expert)) { best = ov; expert = oe; }
+        }
+        if (rank == 0) mx = best;
+        if ((expert & 31) == lane) taken |= 1u << (expert >> 5);
+        if (lane == rank) { sel_x = best; sel_e = expert; }
+    }
+    const double ev = lane < 8 ? exp((double) sel_x - (double) mx) : 0.0;   // 8 exps in parallel, not 256
+    double s = 0.0;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) s += __shfl_sync(0xffffffffu, ev, r, 32);   // ascending rank order
+    s = fmax(s, 6.103515625e-05);
+    if (lane < 8) {
+        out_ids[lane] = sel_e;
+        out_w[lane] = (float) (ev / s);
+    }
+}
+
+static bool router_fast_on() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_ROUTER_FAST");
+        return (e != nullptr && e[0] == '1') ? 1 : 0;   // opt-in: ~1 ULP weight change moved acceptance (prompt 63.4->60.4%)
+    }();
+    return v == 1;
+}
+
+template<bool FAST>
 __global__ void __launch_bounds__(32) router_256_kernel(const float* __restrict__ logits, int k, int* __restrict__ ids,
                                                          float* __restrict__ weights) {
-    __shared__ double s_ex[256];
+    __shared__ double s_ex[FAST ? 1 : 256];
     __shared__ int s_ids[10];
     __shared__ float s_w[10];
-    router_256_body(logits + (size_t) blockIdx.x * 256, k, ids + (size_t) blockIdx.x * k,
-                    weights + (size_t) blockIdx.x * k, s_ex, s_ids, s_w);
+    if constexpr (FAST)
+        router_256_body_fast(logits + (size_t) blockIdx.x * 256, ids + (size_t) blockIdx.x * 8,
+                             weights + (size_t) blockIdx.x * 8);
+    else
+        router_256_body(logits + (size_t) blockIdx.x * 256, k, ids + (size_t) blockIdx.x * k,
+                        weights + (size_t) blockIdx.x * k, s_ex, s_ids, s_w);
 }
 
 __device__ __forceinline__ float rt_mmvf_warp_sum(float value) {
@@ -253,7 +308,7 @@ __device__ __forceinline__ float rt_mmvf_warp_sum(float value) {
 // warp per token through router_256_body.  Logits, ids and weights are bit-identical to the separate GEMV + router pair.
 __device__ unsigned int g_bf16_router_done = 0;
 
-template<int NT>
+template<int NT, bool FAST>
 __global__ void __launch_bounds__(256) bf16_router_256_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
                                                              float* __restrict__ logits, int* __restrict__ ids,
                                                              float* __restrict__ weights, int n_tok, int k) {
@@ -306,11 +361,14 @@ __global__ void __launch_bounds__(256) bf16_router_256_kernel(const float* __res
     if (!s_last) return;
     const int warp = t >> 5;
     if (warp >= n_tok || warp >= NT) return;
-    __shared__ double s_ex[NT][256];
+    __shared__ double s_ex[NT][FAST ? 1 : 256];
     __shared__ int s_ids[NT][10];
     __shared__ float s_w[NT][10];
-    router_256_body(logits + (size_t) warp * 256, k, ids + (size_t) warp * k, weights + (size_t) warp * k,
-                    s_ex[warp], s_ids[warp], s_w[warp]);
+    if constexpr (FAST)
+        router_256_body_fast(logits + (size_t) warp * 256, ids + (size_t) warp * 8, weights + (size_t) warp * 8);
+    else
+        router_256_body(logits + (size_t) warp * 256, k, ids + (size_t) warp * k, weights + (size_t) warp * k,
+                        s_ex[warp], s_ids[warp], s_w[warp]);
 }
 }  // namespace
 
@@ -327,7 +385,10 @@ void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* i
         std::exit(1);
     }
     if (n_expert == 256 && k == 8) {   // Qwen4's router: one warp a token, registers only
-        router_256_kernel<<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(logits, k, ids, weights);
+        if (router_fast_on())
+            router_256_kernel<true><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(logits, k, ids, weights);
+        else
+            router_256_kernel<false><<<(unsigned) n_tokens, 32, 0, (cudaStream_t) stream>>>(logits, k, ids, weights);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) {
             basalt::log::error("basalt", "router_top10 launch: %s", cudaGetErrorString(e));
@@ -374,10 +435,17 @@ bool bf16_router_256(const float* x, const uint16_t* w, int n_tokens, int k, flo
         weights == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
-    if (n_tokens <= 4)
-        bf16_router_256_kernel<4><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
-    else
-        bf16_router_256_kernel<8><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+    if (n_tokens <= 4) {
+        if (router_fast_on())
+            bf16_router_256_kernel<4, true><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+        else
+            bf16_router_256_kernel<4, false><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+    } else {
+        if (router_fast_on())
+            bf16_router_256_kernel<8, true><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+        else
+            bf16_router_256_kernel<8, false><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "bf16_router_256 launch: %s", cudaGetErrorString(e));
