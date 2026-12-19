@@ -1295,20 +1295,25 @@ __global__ void __launch_bounds__(256, 4) hc8_coop_kernel(Hc8Gr p) {
                     p.inj_out[t][r - p.lr] = tot;
                 }
             }
-            if (p.apply) {
-                const int n4 = p.n >> 2, d4 = n4 * p.hc;
-                const int stride = 9 * V4_RT;
-                for (int i4 = gx * V4_RT + threadIdx.x; i4 < d4; i4 += stride) {
-                    const int c = i4 / n4, off4 = i4 - c * n4;
-                    float4 rv = reinterpret_cast<const float4*>(p.R[t])[i4];
-                    const float4 bv = reinterpret_cast<const float4*>(p.bo[t])[off4];
-                    const float wa = 2.0f / (1.0f + expf(-p.inj_prev[t][c] / (float) p.hc));
-                    rv.x = fmaf(bv.x, wa, rv.x);
-                    rv.y = fmaf(bv.y, wa, rv.y);
-                    rv.z = fmaf(bv.z, wa, rv.z);
-                    rv.w = fmaf(bv.w, wa, rv.w);
-                    reinterpret_cast<float4*>(p.R_out[t])[i4] = rv;
-                }
+        }
+        // p.apply (R_out) is elementwise: run it on the CTAs that carry no red4b task (they would otherwise just
+        // wait at grid.sync #2), striding over all T * d4 float4 items.  R was complete at grid.sync #1.
+        if (p.apply && (int) blockIdx.x >= ntasks) {
+            const int n4 = p.n >> 2, d4 = n4 * p.hc;
+            const long long tot = (long long) p.T * d4;
+            const int ib = (int) blockIdx.x - ntasks, nb = (int) gridDim.x - ntasks;
+            for (long long j = (long long) ib * V4_RT + threadIdx.x; j < tot; j += (long long) nb * V4_RT) {
+                const int t = (int) (j / d4);
+                const int i4 = (int) (j - (long long) t * d4);
+                const int c = i4 / n4, off4 = i4 - c * n4;
+                float4 rv = reinterpret_cast<const float4*>(p.R[t])[i4];
+                const float4 bv = reinterpret_cast<const float4*>(p.bo[t])[off4];
+                const float wa = 2.0f / (1.0f + expf(-p.inj_prev[t][c] / (float) p.hc));
+                rv.x = fmaf(bv.x, wa, rv.x);
+                rv.y = fmaf(bv.y, wa, rv.y);
+                rv.z = fmaf(bv.z, wa, rv.z);
+                rv.w = fmaf(bv.w, wa, rv.w);
+                reinterpret_cast<float4*>(p.R_out[t])[i4] = rv;
             }
         }
     }
