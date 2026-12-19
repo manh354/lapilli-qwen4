@@ -953,16 +953,17 @@ struct Q5KTraits {
     using Block = Q5KBlock;
     static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
     __device__ static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
-    struct W { int vl[2], vh[2]; uint16_t aux[2]; half2 dm; int bq8_offset; };
+    // Unpacked in load() so apply() over up to 8 columns only runs the four DP4As and the scale FMAs.
+    struct W { int v[4]; uint32_t scm; float2 dmf; int bq8_offset; };
     __device__ static W load(const Block* __restrict__ bq5, int iqs) {
         W r;
         r.bq8_offset = 2 * ((iqs / 2) / 4);
         const int* ql = reinterpret_cast<const int*>(bq5->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
         const int* qh = reinterpret_cast<const int*>(bq5->qh + 4 * ((iqs / 2) % 4));
-        r.vl[0] = (int) __ldcs((const unsigned int*) &ql[0]);
-        r.vl[1] = (int) __ldcs((const unsigned int*) &ql[4]);
-        r.vh[0] = (int) __ldcs((const unsigned int*) &qh[0]) >> r.bq8_offset;
-        r.vh[1] = (int) __ldcs((const unsigned int*) &qh[4]) >> r.bq8_offset;
+        const int vl0 = (int) __ldcs((const unsigned int*) &ql[0]);
+        const int vl1 = (int) __ldcs((const unsigned int*) &ql[4]);
+        const int vh0 = (int) __ldcs((const unsigned int*) &qh[0]) >> r.bq8_offset;
+        const int vh1 = (int) __ldcs((const unsigned int*) &qh[4]) >> r.bq8_offset;
         const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq5->scales);
         const int j = r.bq8_offset / 2;
         const int jm = j & 1;
@@ -970,9 +971,20 @@ struct Q5KTraits {
         const uint32_t s2 = __ldcs((const unsigned short*) &scales[jm + 2]);
         const uint32_t s4 = __ldcs((const unsigned short*) &scales[jm + 4]);
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
-        r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-        r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-        r.dm = bq5->dm;
+        uint16_t aux[2];
+        aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        r.scm = pack_scale_min(aux);
+        r.dmf = __half22float2(bq5->dm);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int vl0i = (vl0 >> (4 * i)) & 0x0f0f0f0f;
+            const int vl1i = (vl1 >> (4 * i)) & 0x0f0f0f0f;
+            const int vh0i = ((vh0 >> i) << 4) & 0x10101010;
+            const int vh1i = ((vh1 >> i) << 4) & 0x10101010;
+            r.v[2 * i] = vl0i | vh0i;
+            r.v[2 * i + 1] = vl1i | vh1i;
+        }
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
@@ -986,20 +998,29 @@ struct Q5KTraits {
             u[2 * i] = q8[0];
             u[2 * i + 1] = q8[4];
         }
-        return q5_q8_dot_impl(r.vl, r.vh, u, pack_scale_min(r.aux), r.dm, d8);
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int dot1 = DP4A(r.v[2 * i], u[2 * i], DP4A(r.v[2 * i + 1], u[2 * i + 1], 0));
+            const int dot2 = DP4A(0x01010101, u[2 * i], DP4A(0x01010101, u[2 * i + 1], 0));
+            sumf_d += d8[i] * (dot1 * (int) packed_byte(r.scm, i));
+            sumf_m += d8[i] * (dot2 * (int) packed_byte(r.scm, 2 + i));
+        }
+        return r.dmf.x * sumf_d - r.dmf.y * sumf_m;
     }
 };
 struct Q4KTraits {
     using Block = Q4KBlock;
     static constexpr int DIV = QK, T = QI / VDR, KBY = QK / Q8K, BPI = VDR * WARPS * WARP / QI;
     __device__ static int kqs(int tid) { return VDR * (tid % (QI / VDR)); }
-    struct W { int v[2]; uint16_t aux[2]; half2 dm; int bq8_offset; };
+    struct W { int v[4]; uint32_t scm; float2 dmf; int bq8_offset; };
     __device__ static W load(const Block* __restrict__ bq4, int iqs) {
         W r;
         r.bq8_offset = 2 * ((iqs / 2) / 4);
         const int* ql = reinterpret_cast<const int*>(bq4->qs + 16 * r.bq8_offset + 4 * ((iqs / 2) % 4));
-        r.v[0] = (int) __ldcs((const unsigned int*) &ql[0]);
-        r.v[1] = (int) __ldcs((const unsigned int*) &ql[4]);
+        const int w0 = (int) __ldcs((const unsigned int*) &ql[0]);
+        const int w1 = (int) __ldcs((const unsigned int*) &ql[4]);
         const uint16_t* scales = reinterpret_cast<const uint16_t*>(bq4->scales);
         const int j = r.bq8_offset / 2;
         const int jm = j & 1;
@@ -1007,9 +1028,16 @@ struct Q4KTraits {
         const uint32_t s2 = __ldcs((const unsigned short*) &scales[jm + 2]);
         const uint32_t s4 = __ldcs((const unsigned short*) &scales[jm + 4]);
         const uint32_t hi = uint32_t(-int32_t(j >= 2));
-        r.aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
-        r.aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
-        r.dm = bq4->dm;
+        uint16_t aux[2];
+        aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+        r.scm = pack_scale_min(aux);
+        r.dmf = __half22float2(bq4->dm);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            r.v[2 * i] = (w0 >> (4 * i)) & 0x0f0f0f0f;
+            r.v[2 * i + 1] = (w1 >> (4 * i)) & 0x0f0f0f0f;
+        }
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ bq8, int iqs) {
@@ -1023,7 +1051,16 @@ struct Q4KTraits {
             u[2 * i] = q8[0];
             u[2 * i + 1] = q8[4];
         }
-        return q4_q8_dot_impl(r.v, u, pack_scale_min(r.aux), r.dm, d8);
+        float sumf_d = 0.0f;
+        float sumf_m = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int dot1 = DP4A(r.v[2 * i + 1], u[2 * i + 1], DP4A(r.v[2 * i], u[2 * i], 0));
+            const int dot2 = DP4A(0x01010101, u[2 * i + 1], DP4A(0x01010101, u[2 * i], 0));
+            sumf_d += d8[i] * (dot1 * (int) packed_byte(r.scm, i));
+            sumf_m += d8[i] * (dot2 * (int) packed_byte(r.scm, 2 + i));
+        }
+        return r.dmf.x * sumf_d - r.dmf.y * sumf_m;
     }
 };
 struct Q20Traits {
