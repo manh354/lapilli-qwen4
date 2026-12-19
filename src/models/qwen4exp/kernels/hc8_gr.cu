@@ -13,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 #include <cooperative_groups.h>
+#include "basalt/kernels/q8_1_finite.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -49,6 +50,7 @@ struct Hc8Gr {
     int T, n, hc, lr, ninj;
     bool apply;
     float eps;
+    void* xq_dst;   // optional: quantize mixed -> q8_1 blocks (n/32 * 36 B per token) in the coop tail
 };
 
 __device__ __forceinline__ const float* src_of(const Hc8Gr& p, int t) { return p.apply ? p.R_out[t] : p.R[t]; }
@@ -1148,6 +1150,32 @@ __global__ void __launch_bounds__(256, 4) hc8_up4b_256_dp4a_kernel(Hc8Gr p) {
     }
 }
 
+struct Hc8Q81 { half2 ds; int8_t qs[32]; };   // = Q81Block (native_mmvq.cu)
+
+// The q8_1 quantize of native_quantize_q8_1_kernel in the hc8 TU's (no fast-math) arithmetic: its fast-math
+// divisions are written as __fdividef, the rest is the q8_1_finite.hpp contract.
+__device__ __forceinline__ int8_t hc8_q81_q(const float xi, const float d, const float amax) {
+    if (amax == 0.0f) return 0;
+    const float q = roundf(__fdividef(xi, d));
+    return (int8_t) (q > 127.0f ? 127.0f : q < -127.0f ? -127.0f : q);
+}
+__device__ __forceinline__ void hc8_q81_one(const float* __restrict__ x, Hc8Q81* __restrict__ y, int i) {
+    const float xi = x[i];
+    float amax = fabsf(xi);
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    float sum = xi;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    const float d = q8_1_finite(__fdividef(amax, 127.0f));
+    y[i >> 5].qs[i & 31] = hc8_q81_q(xi, d, amax);
+    if ((i & 31) == 0) y[i >> 5].ds = q8_1_ds(d, sum);
+}
+__global__ void __launch_bounds__(256) hc8_q81_tail_kernel(const float* __restrict__ x, void* __restrict__ y, int n) {
+    for (int i = (int) blockIdx.x * 256 + (int) threadIdx.x; i < n; i += (int) gridDim.x * 256)
+        hc8_q81_one(x, (Hc8Q81*) y, i);
+}
+
 // HC8_COOP: the three 4b read kernels (down4b -> red4b -> up4b) in ONE cooperative grid of 320 CTAs (80 SMs x 4):
 // phase 1 = the down4b_256_dp4a body on the 64 x 5 tiles (sl = blockIdx.x % 64, rby = blockIdx.x / 64);
 // grid.sync(); phase 2 = the red4b<8,true> tasks (9 x T blocks, block-strided; gx replaces blockIdx.x, 9 = gridDim.x);
@@ -1409,6 +1437,15 @@ __global__ void __launch_bounds__(256, 4) hc8_coop_kernel(Hc8Gr p) {
         p.mixed[mt][d0 + mi] = m / (float) p.hc;
     }
     }
+    if (p.xq_dst != nullptr) {
+        // tail: quantize mixed -> q8_1 (n/32 blocks of 36 B per token), same arithmetic as native_quantize_q8_1
+        cooperative_groups::this_grid().sync();
+        const int ntot = p.T * p.n;
+        for (int i = (int) blockIdx.x * 256 + (int) threadIdx.x; i < ntot; i += (int) gridDim.x * 256) {
+            const int t = i / p.n, j = i - t * p.n;
+            hc8_q81_one(p.mixed[t], (Hc8Q81*) p.xq_dst + (size_t) t * (p.n / 32), j);
+        }
+    }
 }
 
 bool hc8_coop_on() {
@@ -1472,7 +1509,7 @@ template <int NT> void u4_launch(const Hc8Gr& p, bool v2, bool dp4a, cudaStream_
         hc8_up4b_kernel<NT, 320><<<(unsigned) ((p.n + V4_UD - 1) / V4_UD), V4_UT, 0, st>>>(p);
     }
 }
-void read4b(const Hc8Gr& p, cudaStream_t st) {
+bool read4b(const Hc8Gr& p, cudaStream_t st) {
     const int ns = p.n * p.hc / V4_COLS;
     if (hc8_coop_on() && ns == 64 && p.hc == 4 && p.n == 2048 && p.lr == 256 && p.T >= 1 && p.T <= 8) {
         bool ok = false;
@@ -1486,7 +1523,7 @@ void read4b(const Hc8Gr& p, cudaStream_t st) {
             case 7: ok = hc8_coop_launch<7>(p, st); break;
             default: ok = hc8_coop_launch<8>(p, st); break;
         }
-        if (ok) return;
+        if (ok) return true;
     }
     const bool v2 = hc8_v2_on();
     const bool d256 = v2 && p.lr == 256 && ns == 64;
@@ -1517,6 +1554,7 @@ void read4b(const Hc8Gr& p, cudaStream_t st) {
         case 7: u4_launch<7>(p, v2, dp4a_u, st); break;
         default: u4_launch<8>(p, v2, dp4a_u, st); break;
     }
+    return false;
 }
 
 // the three-kernel read: BASALT_HC8_4B=1 / =0, otherwise where the sliced read runs (hc8_sk_on: compute capability < 8)
@@ -1550,7 +1588,7 @@ bool hc8_4b_ok(const Hc8Gr& p) {
 
 }  // namespace
 
-bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream) {
+bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t hc, void* stream, void* xq_dst) {
     if (!hc8_enabled() || n_tok < 1 || a == nullptr) return false;
     Hc8View vd, vu, vi;
     if (!hc8_view(a[0].w_down, vd)) return false;
@@ -1587,10 +1625,14 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     p.qu = vu.q; p.su = vu.s; p.su_row = vu.srow;
     if (inj) { p.qi = vi.q; p.si = vi.s; p.si_row = vi.srow; }
     p.T = n_tok; p.n = (int) n_embd; p.hc = (int) hc; p.lr = vd.rows; p.ninj = inj ? (int) hc : 0;
-    p.apply = a[0].apply; p.eps = a[0].eps;
+    p.apply = a[0].apply; p.eps = a[0].eps; p.xq_dst = xq_dst;
     cudaStream_t st = (cudaStream_t) stream;
     if (hc8_4b_ok(p)) {   // on V100, the read in three kernels (the norm inside the slice)
-        read4b(p, st);
+        const bool coop = read4b(p, st);
+        if (xq_dst != nullptr && !coop) {   // coop unavailable: quantize each token's mixed after the read
+            for (int t = 0; t < n_tok; ++t)
+                hc8_q81_tail_kernel<<<(unsigned) ((p.n + 255) / 256), 256, 0, st>>>(a[t].mixed, (char*) xq_dst + (size_t) t * (p.n / 32) * sizeof(Hc8Q81), p.n);
+        }
         const cudaError_t e4 = cudaGetLastError();
         if (e4 != cudaSuccess) {
             basalt::log::error("basalt", "hc8_gr_read (three-kernel path): %s", cudaGetErrorString(e4));
@@ -1612,6 +1654,9 @@ bool hc8_gr_read_multi(const FusedGrArgs* a, int n_tok, int64_t n_embd, int64_t 
     }
     if (up_v) uv_up(p, st);
     else hc8_up_kernel<<<(unsigned) ((n_embd + UP_THREADS / 32 - 1) / (UP_THREADS / 32)), UP_THREADS, 0, st>>>(p);
+    if (xq_dst != nullptr)
+        for (int t = 0; t < n_tok; ++t)
+            hc8_q81_tail_kernel<<<(unsigned) ((p.n + 255) / 256), 256, 0, st>>>(a[t].mixed, (char*) xq_dst + (size_t) t * (p.n / 32) * sizeof(Hc8Q81), p.n);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         basalt::log::error("basalt", "hc8_gr_read: %s", cudaGetErrorString(e));

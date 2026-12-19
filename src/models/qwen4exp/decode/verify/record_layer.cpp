@@ -96,7 +96,8 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         }
         pending = false;
     }
-    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out) {
+    auto gr_read_group = [&](int half, bool apply, float* inj_prev, float* inj_out, void* xq_dst = nullptr,
+                            bool* q8_done = nullptr) {
         FusedGrArgs fa[kFusedGrMaxT];
         for (int t = 0; t < T; ++t) {
             FusedGrArgs& a = fa[t];
@@ -108,7 +109,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             a.inject_out = inj_out + t * HC; a.mixed = v_.mixed_ + t * N;
         }
         fused_gr_read_multi(fa, n, v_.xn_, cs, v_.prof_on_ ? v_.prof_ : nullptr,
-                            (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+                            (int) (l * kProfPer + (half == 0 ? 27 : 30)), xq_dst, q8_done);
     };
     auto hc_args = [&](int half, bool apply, float* inj_prev, float* inj_out) {
         HcFusedArgs h;
@@ -158,6 +159,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             mid_ok = mid_chain_supported(ma);
         }
     }
+    bool q8_fused = false;
     {
         // the read's first kernel follows a combine, copy or wait: a plain launch, except after the device-planned
         // tail's combine kernel (PDL2)
@@ -180,7 +182,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
             h.pf[0] = wn[1]->data; h.pf_bytes[0] = (size_t) HC * N * sizeof(float);
             hc_fused_read(h, cs);
         } else {
-            gr_read_group(0, pending, v_.inj2_, v_.inj_);
+            gr_read_group(0, pending, v_.inj2_, v_.inj_, v_.xq_, &q8_fused);
         }
     }
     if (v_.dflash_taps_ != nullptr) {   // DFlash 2 block drafter: v_.mixed_ is the hidden of the previous layer's output
@@ -195,7 +197,7 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
     }
     stamp(l, 1);
     if (gs_ring) {
-        if (!read_q8) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);
+        if (!read_q8 && !q8_fused) native_quantize_q8_1(v_.mixed_, v_.xq_, (int) N, n, cs);   // fused into the hc8 read tail when it ran
         const int64_t r = l - v_.lb_;
         dec_moe_mix_publish(v_.xq_, v_.mixed_, n, (int) N, v_.gs_m_xq_ + (size_t) r * v_.dm_->xq_stride,
                             v_.gs_m_x_ + (size_t) r * v_.dm_->x_stride, v_.dm_->m_w + 48, (uint32_t) (r + 1), gs_split, cs);
@@ -219,9 +221,9 @@ bool Verifier::WindowRecorder::pre(int64_t l) {
         if (mid_ok) {
             // the middle ran in the mid chain
         } else if (!is_qsa_layer(g, l)) {
-            if (!gdn(l, v, read_q8, gs_split)) return false;
+            if (!gdn(l, v, read_q8, gs_split, q8_fused)) return false;
         } else {
-            if (!qsa(l, v, read_q8)) return false;
+            if (!qsa(l, v, read_q8, q8_fused)) return false;
         }
     } catch (const std::exception& e) {
         err = "verify layer " + std::to_string(l) + ": " + e.what();

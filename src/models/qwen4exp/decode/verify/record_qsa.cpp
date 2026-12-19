@@ -21,7 +21,7 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) {
+bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8, bool q8_fused) {
     using namespace basalt::kernels;
     const int n = T;
     float* xm = v_.mixed_;
@@ -86,7 +86,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     if (qsaf_wide) {
         {
             PdlScope ps(pdl);   // after the hc read
-            if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+            if (!read_q8 && !q8_fused) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         }
         cudaEventRecord(v_.qev_[0], cs);
         for (cudaStream_t q : v_.qs_) cudaStreamWaitEvent(q, v_.qev_[0], 0);
@@ -151,7 +151,7 @@ bool Verifier::WindowRecorder::qsa(int64_t l, const LayerView& v, bool read_q8) 
     } else {
     {
         PdlScope ps(pdl);   // after the hc read, up to the K/V norms
-        if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+        if (!read_q8 && !q8_fused) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
         if (qb) bf16_gemv_fp32_mmvf_multi(v_.mixed_, N, (const uint16_t*) wik->data, idx_raw, ID, N, ID, n, cs);
         else for (int t = 0; t < T; ++t)
             bf16_gemv_fp32_mmvf(v_.mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);

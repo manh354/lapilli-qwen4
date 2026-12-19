@@ -22,8 +22,8 @@ struct Verifier::WindowRecorder {
     bool inputs();
     bool ple_fork();
     bool pre(int64_t l);
-    bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split);
-    bool qsa(int64_t l, const LayerView& v, bool read_q8);
+    bool gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split, bool q8_fused = false);
+    bool qsa(int64_t l, const LayerView& v, bool read_q8, bool q8_fused = false);
     bool post(int64_t l);
     bool head();
     float* Rt(int t) const { return v_.R_ + (size_t) t * HC * N; }

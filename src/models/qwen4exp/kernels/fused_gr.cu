@@ -673,7 +673,7 @@ std::atomic<int> g_variant[64];
 
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
-                         int stamp_i0) {
+                         int stamp_i0, void* xq_dst, bool* q8_done) {
     if (n_tok < 1 || n_tok > kFusedGrMaxT || xn_scratch == nullptr) {
         basalt::log::error("basalt", "fused_gr_read_multi: invalid arguments");
         std::exit(1);
@@ -689,7 +689,10 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             std::exit(1);
         }
     }
-    if (hc8_gr_read_multi(a, n_tok, N, HC, stream)) return;
+    if (hc8_gr_read_multi(a, n_tok, N, HC, stream, xq_dst)) {
+        if (q8_done) *q8_done = (xq_dst != nullptr);   // the 8-bit read quantized mixed -> xq_dst (coop tail or fallback)
+        return;
+    }
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;

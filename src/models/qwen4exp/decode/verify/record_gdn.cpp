@@ -11,7 +11,7 @@
 namespace basalt::core {
 using namespace verify_detail;
 
-bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split) {
+bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, bool gs_split, bool q8_fused) {
     using namespace basalt::kernels;
     const int n = T;
     float* xm = v_.mixed_;
@@ -76,7 +76,7 @@ bool Verifier::WindowRecorder::gdn(int64_t l, const LayerView& v, bool read_q8, 
         dense_proj(2, wg->native_type, wg->native_data, v_.xq_, v_.z_, (int) N, (int) ZV, n, v_.sh_cs_);
         cudaEventRecord(v_.ev_join_, v_.sh_cs_);
     };
-    if (!read_q8) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
+    if (!read_q8 && !q8_fused) native_quantize_q8_1(xm, v_.xq_, (int) N, n, cs);
     // qkv and z in one dense_tc_pair launch for every window width, then the
     // one-launch recurrence with the gated norm
     if (gdnf && !pair_ok)
