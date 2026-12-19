@@ -653,8 +653,8 @@ __global__ void __launch_bounds__(256, 4) hc8_down4b_256_kernel(Hc8Gr p) {
             const bool inj = r >= p.lr;
             const int8_t* q = inj ? p.qi + (size_t) (r - p.lr) * D : p.qd + (size_t) r * D;
             const uint16_t* s = inj ? p.si + (size_t) (r - p.lr) * p.si_row : p.sd + (size_t) r * p.sd_row;
-            w[a] = reinterpret_cast<const uint4*>(q + k0)[sub];
-            sh[a] = s[k0 / G8 + (sub >> 1)];
+            w[a] = __ldcs(&reinterpret_cast<const uint4*>(q + k0)[sub]);
+            sh[a] = __ldcs((const unsigned short*) &s[k0 / G8 + (sub >> 1)]);
         }
     }
     if (stage) {
@@ -883,10 +883,10 @@ __global__ void __launch_bounds__(256, 4) hc8_up4b_256_kernel(Hc8Gr p) {
     if (on) {
         const size_t row = (size_t) c * n + d0 + i;
         const uint4* q4 = reinterpret_cast<const uint4*>(p.qu + row * LR);
-        w0 = q4[q];
-        w1 = q4[q + 8];
+        w0 = __ldcs(&q4[q]);
+        w1 = __ldcs(&q4[q + 8]);
         const uint32_t* s2 = reinterpret_cast<const uint32_t*>(p.su + row * p.su_row);
-        s_raw = s2[q & 3];
+        s_raw = __ldcs(&s2[q & 3]);
     }
     float4 lv[NL];
 #pragma unroll

@@ -357,6 +357,12 @@ __device__ __forceinline__ int load_int_b2(const void* ptr, int i32) {
     value |= x[2 * i32 + 1] << 16;
     return value;
 }
+__device__ __forceinline__ int load_int_b2_cs(const void* ptr, int i32) {
+    const unsigned short* x = static_cast<const unsigned short*>(ptr);
+    int value = (int) __ldcs(x + 2 * i32);
+    value |= (int) __ldcs(x + 2 * i32 + 1) << 16;
+    return value;
+}
 
 __device__ __forceinline__ float q3_q8_dot_impl(int vl, int vh, const int* __restrict__ u,
                                               const uint8_t* __restrict__ scales,
@@ -1088,8 +1094,8 @@ struct Q6KTraits {
         r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
         const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
         const int vh_shift = 2 * ((iqs % 16) / 8);
-        r.vl = load_int_b2(w->ql, iqs);
-        r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+        r.vl = load_int_b2_cs(w->ql, iqs);
+        r.vh = load_int_b2_cs(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
         r.scales = w->scales + scale_offset;
         r.d = w->d;
         return r;

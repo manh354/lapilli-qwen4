@@ -53,6 +53,12 @@ __device__ __forceinline__ int load_b2(const void* ptr, int i32) {
     const uint16_t* x = static_cast<const uint16_t*>(ptr);
     return (int) x[2 * i32] | ((int) x[2 * i32 + 1] << 16);
 }
+__device__ __forceinline__ int load_b2_cs(const void* ptr, int i32) {
+    const unsigned short* x = static_cast<const unsigned short*>(ptr);
+    int value = (int) __ldcs(x + 2 * i32);
+    value |= (int) __ldcs(x + 2 * i32 + 1) << 16;
+    return value;
+}
 
 // native_mmvq's Q6KTraits::load for lane `iqs`: the weight half of one virtual thread's dot
 struct W6 {
@@ -64,9 +70,9 @@ __device__ __forceinline__ W6 q6_load(const Q6KBlock* __restrict__ b, int iqs) {
     W6 r;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
-    r.vl = load_b2(b->ql, iqs);
-    r.vh = load_b2(b->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
-    r.sc = (int) (uint8_t) b->scales[scale_offset] | ((int) (uint8_t) b->scales[scale_offset + 4] << 8);
+    r.vl = load_b2_cs(b->ql, iqs);
+    r.vh = load_b2_cs(b->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+    r.sc = (int) __ldcs((const unsigned char*) &b->scales[scale_offset]) | ((int) __ldcs((const unsigned char*) &b->scales[scale_offset + 4]) << 8);
     r.d = __half2float(b->d);
     return r;
 }
