@@ -372,6 +372,143 @@ __global__ void __launch_bounds__(256) bf16_router_256_kernel(const float* __res
 }
 }  // namespace
 
+// Cooperative exact router: all 256 threads do ONE exp(double) per logit (the old body had one warp doing 8
+// sequential exps per lane), the sum is a double tree (same value to ~1e-16; the float inv and all the p / top-k /
+// renorm arithmetic below is the old router_256_body's code unchanged), then the old top-8 loop one warp per token.
+template<int NT>
+__global__ void __launch_bounds__(256) bf16_router_256_coop_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
+                                                                   float* __restrict__ logits, int* __restrict__ ids,
+                                                                   float* __restrict__ weights, int n_tok, int k) {
+    constexpr int BLOCK = 256, IT = 4, NIN = 2048;
+    const int t = threadIdx.x;
+    const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(w + (size_t) blockIdx.x * NIN);
+    uint32_t wv[IT];
+#pragma unroll
+    for (int i = 0; i < IT; ++i) wv[i] = weights2[t + i * BLOCK];
+    __shared__ float partials[NT][32];
+    float acc[NT];
+#pragma unroll
+    for (int kk = 0; kk < NT; ++kk) acc[kk] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < IT; ++i) {
+        const int pair = t + i * BLOCK;
+        const float w0 = f32_from_bf16((uint16_t) wv[i]), w1 = f32_from_bf16((uint16_t) (wv[i] >> 16));
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk) {
+            if (kk < n_tok) {
+                const float2 input = reinterpret_cast<const float2*>(x + (size_t) kk * NIN)[pair];
+                acc[kk] = __fmaf_rn(w0, input.x, acc[kk]);
+                acc[kk] = __fmaf_rn(w1, input.y, acc[kk]);
+            }
+        }
+    }
+#pragma unroll
+    for (int kk = 0; kk < NT; ++kk) acc[kk] = rt_mmvf_warp_sum(acc[kk]);
+    if ((t & 31) == 0)
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk) partials[kk][t / 32] = acc[kk];
+    __syncthreads();
+    if (t < 32)
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk) acc[kk] = rt_mmvf_warp_sum(t < (BLOCK / 32) ? partials[kk][t] : 0.0f);
+    __shared__ int s_last;
+    if (t == 0) {
+#pragma unroll
+        for (int kk = 0; kk < NT; ++kk)
+            if (kk < n_tok) logits[(size_t) kk * 256 + blockIdx.x] = acc[kk];
+        __threadfence();
+        if (atomicAdd(&g_bf16_router_done, 1u) == 255u) {
+            atomicExch(&g_bf16_router_done, 0u);
+            s_last = 1;
+        } else {
+            s_last = 0;
+        }
+    }
+    __syncthreads();
+    if (!s_last) return;
+
+    __shared__ float sp[NT][256];
+    __shared__ double s_ex[256];
+    __shared__ float s_mx[8];
+    __shared__ double s_sw[8];
+    __shared__ int s_ids[NT][10];
+    __shared__ float s_w[NT][10];
+    for (int tt = 0; tt < n_tok; ++tt) {
+        const float xv = logits[(size_t) tt * 256 + t];
+        float mv = xv;
+#pragma unroll
+        for (int off = 16; off; off >>= 1) mv = fmaxf(mv, __shfl_xor_sync(0xffffffffu, mv, off, 32));
+        if ((t & 31) == 0) s_mx[t >> 5] = mv;
+        __syncthreads();
+        if (t == 0) {
+            float m = s_mx[0];
+            for (int w = 1; w < 8; ++w) m = fmaxf(m, s_mx[w]);
+            s_mx[0] = m;
+        }
+        __syncthreads();
+        const double e = exp((double) xv - (double) s_mx[0]);
+        s_ex[t] = e;
+        double vl = e;
+#pragma unroll
+        for (int off = 16; off; off >>= 1) vl += __shfl_xor_sync(0xffffffffu, vl, off, 32);
+        if ((t & 31) == 0) s_sw[t >> 5] = vl;
+        __syncthreads();
+        if (t == 0) {
+            double sum = s_sw[0];
+            for (int w = 1; w < 8; ++w) sum += s_sw[w];
+            s_sw[0] = sum;
+        }
+        __syncthreads();
+        const float inv = (float) (1.0 / s_sw[0]);
+        sp[tt][t] = (float) (e * inv);
+        __syncthreads();
+    }
+    const int warp = t >> 5, lane = t & 31;
+    if (warp >= n_tok || warp >= NT) return;
+    float p[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) p[i] = sp[warp][lane + 32 * i];
+    unsigned taken = 0u;
+    for (int rank = 0; rank < k; ++rank) {
+        float best = -INFINITY;
+        int expert = 256;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const float v = (taken >> i & 1u) ? -INFINITY : p[i];
+            if (v > best || (v == best && lane + 32 * i < expert)) { best = v; expert = lane + 32 * i; }
+        }
+#pragma unroll
+        for (int off = 16; off; off >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, off, 32);
+            const int oe = __shfl_xor_sync(0xffffffffu, expert, off, 32);
+            if (ov > best || (ov == best && oe < expert)) { best = ov; expert = oe; }
+        }
+        if ((expert & 31) == lane) {
+            taken |= 1u << (expert >> 5);
+            s_ids[warp][rank] = expert;
+            s_w[warp][rank] = best;
+        }
+    }
+    __syncwarp();
+    if (lane == 0) {
+        double s = 0.0;
+        for (int i = 0; i < k; ++i) s += (double) s_w[warp][i];
+        const double sc = fmax(s, 6.103515625e-05);
+        for (int i = 0; i < k; ++i) {
+            ids[(size_t) warp * k + i] = s_ids[warp][i];
+            weights[(size_t) warp * k + i] = (float) ((double) s_w[warp][i] / sc);
+        }
+    }
+}
+
+static bool router_coop_on() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_ROUTER_COOP");
+        return (e != nullptr && e[0] == '0') ? 0 : 1;
+    }();
+    return v == 1;
+}
+
 void router_top10(const float* logits, int n_tokens, int n_expert, int k, int* ids, float* weights,
                   void* stream) {
     if (n_tokens <= 0 || n_expert <= 0 || k <= 0) return;
@@ -435,7 +572,12 @@ bool bf16_router_256(const float* x, const uint16_t* w, int n_tokens, int k, flo
         weights == nullptr || (reinterpret_cast<uintptr_t>(x) & 7u) != 0)
         return false;
     const cudaStream_t st = (cudaStream_t) stream;
-    if (n_tokens <= 4) {
+    if (router_coop_on()) {   // cooperative exact: one exp(double) per thread + double tree sum (same weights as old)
+        if (n_tokens <= 4)
+            bf16_router_256_coop_kernel<4><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+        else
+            bf16_router_256_coop_kernel<8><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
+    } else if (n_tokens <= 4) {
         if (router_fast_on())
             bf16_router_256_kernel<4, true><<<dim3(256), dim3(256), 0, st>>>(x, w, logits, ids, weights, n_tokens, k);
         else
