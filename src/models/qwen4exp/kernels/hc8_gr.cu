@@ -12,6 +12,7 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <cooperative_groups.h>
 
 #include <cstdio>
 #include <cstdlib>
@@ -1147,6 +1148,289 @@ __global__ void __launch_bounds__(256, 4) hc8_up4b_256_dp4a_kernel(Hc8Gr p) {
     }
 }
 
+// HC8_COOP: the three 4b read kernels (down4b -> red4b -> up4b) in ONE cooperative grid of 320 CTAs (80 SMs x 4):
+// phase 1 = the down4b_256_dp4a body on the 64 x 5 tiles (sl = blockIdx.x % 64, rby = blockIdx.x / 64);
+// grid.sync(); phase 2 = the red4b<8,true> tasks (9 x T blocks, block-strided; gx replaces blockIdx.x, 9 = gridDim.x);
+// grid.sync(); phase 3 = the up4b_256_dp4a body on blocks 0..n/8-1.  Same arithmetic, same global buffers:
+// bit-identical to the 3-kernel sequence, no atomics, no spins.
+template <int NT>
+__global__ void __launch_bounds__(256, 4) hc8_coop_kernel(Hc8Gr p) {
+    {
+        __shared__ __align__(16) int4 c_xq[NT][8];
+        __shared__ float c_xd[NT][8];
+    __shared__ __align__(16) int4 xq[NT][8];
+    __shared__ float xd[NT][8];
+    const int sl = (int) (blockIdx.x % 64u), rby = (int) (blockIdx.x / 64u);
+    const int k0 = sl * V4_COLS, n = p.n, c = k0 / n, D = n * p.hc, nrows = p.lr + p.ninj;
+    const int r0 = rby * V4_D256_ROWS, count = min(V4_D256_ROWS, nrows - r0);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane & 7, rq = lane >> 3;
+    const bool stage = warp < NT;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f), b = v, wn = v;
+    float ij = 0.0f;
+    if (stage) {
+        const int t = warp, j = 4 * lane;
+        v = *reinterpret_cast<const float4*>(p.R[t] + k0 + j);
+        wn = *reinterpret_cast<const float4*>(p.w_norm + k0 + j);
+        if (p.apply) {
+            b = *reinterpret_cast<const float4*>(p.bo[t] + (k0 - c * n) + j);
+            ij = p.inj_prev[t][c];
+        }
+    }
+    uint4 w[2];
+    uint16_t sh[2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        w[a] = make_uint4(0u, 0u, 0u, 0u);
+        sh[a] = 0u;
+        const int lb = 4 * (warp + 8 * a);
+        if (lb < count) {
+            const int r = min(r0 + lb + rq, nrows - 1);
+            const bool inj = r >= p.lr;
+            const int8_t* q = inj ? p.qi + (size_t) (r - p.lr) * D : p.qd + (size_t) r * D;
+            const uint16_t* s = inj ? p.si + (size_t) (r - p.lr) * p.si_row : p.sd + (size_t) r * p.sd_row;
+            w[a] = __ldcs(&reinterpret_cast<const uint4*>(q + k0)[sub]);
+            sh[a] = __ldcs((const unsigned short*) &s[k0 / G8 + (sub >> 1)]);
+        }
+    }
+    if (stage) {
+        const int t = warp, j = 4 * lane;
+        if (p.apply) {
+            const float wa = 2.0f / (1.0f + expf(-ij / (float) p.hc));
+            v.x = fmaf(b.x, wa, v.x);
+            v.y = fmaf(b.y, wa, v.y);
+            v.z = fmaf(b.z, wa, v.z);
+            v.w = fmaf(b.w, wa, v.w);
+        }
+        if (rby == 0) {
+            float ss = 0.0f;
+            ss = fmaf(v.x, v.x, ss);
+            ss = fmaf(v.y, v.y, ss);
+            ss = fmaf(v.z, v.z, ss);
+            ss = fmaf(v.w, v.w, ss);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            if (lane == 0) g_v4_ssq[sl * MT + t] = ss;
+        }
+        const float y0 = v.x * wn.x, y1 = v.y * wn.y, y2 = v.z * wn.z, y3 = v.w * wn.w;
+        float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int g = lane >> 2;
+        ((int*) &xq[t][g])[lane & 3] = hc8_pack_s8(y0, y1, y2, y3, inv);
+        if ((lane & 3) == 0) xd[t][g] = amax * (1.0f / 127.0f);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        const int lb = 4 * (warp + 8 * a);
+        if (lb >= count) break;
+        const int r = r0 + lb + rq;
+        float vt[NT];
+        const float sfa = f16f(sh[a]);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int4 xv = xq[t][sub];
+            int acc = 0;
+            acc = __dp4a((int) w[a].x, xv.x, acc);
+            acc = __dp4a((int) w[a].y, xv.y, acc);
+            acc = __dp4a((int) w[a].z, xv.z, acc);
+            acc = __dp4a((int) w[a].w, xv.w, acc);
+            vt[t] = (sfa * xd[t][sub]) * (float) acc;
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) vt[t] += __shfl_xor_sync(0xffffffffu, vt[t], o);
+            if (sub == t && r < r0 + count) g_sk_part[((size_t) sl * MT + t) * SK_ROWS + r] = vt[t];
+        }
+    }
+    }
+    cooperative_groups::this_grid().sync();
+    {
+        __shared__ float c_rs_s[MAX_HC];
+        __shared__ float c_pw[V4_RW][32];
+        const int nrblk = (p.lr + p.ninj + 31) / 32;
+        const int ntasks = nrblk * p.T;
+        for (int it = (int) blockIdx.x; it < ntasks; it += (int) gridDim.x) {
+            const int t = it / nrblk, gx = it - t * nrblk;
+            const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, r = gx * 32 + lane;
+            const int nrows = p.lr + p.ninj, spc = p.n / V4_COLS, per = (64 + V4_RW - 1) / V4_RW;
+            const int s0 = warp * per, s1 = min(s0 + per, 64);
+            float sq = 0.0f;
+            const bool rsw = warp < p.hc;
+            if (rsw)
+                for (int k = lane; k < spc; k += 32) sq += g_v4_ssq[(warp * spc + k) * MT + t];
+            float part[8];
+#pragma unroll
+            for (int k = 0; k < 8; ++k)
+                part[k] = (s0 + k < s1 && r < nrows) ? g_sk_part[((size_t) (s0 + k) * MT + t) * SK_ROWS + r] : 0.0f;
+            if (rsw) {
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+                if (lane == 0) {
+                    c_rs_s[warp] = rsqrtf(sq / (float) p.n + p.eps);
+                    if (gx == 0) p.rs[t][warp] = c_rs_s[warp];
+                }
+            }
+            __syncthreads();
+            int cs = s0 / spc, next = (cs + 1) * spc;
+            float v = 0.0f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (s0 + k >= s1) break;
+                if (s0 + k == next) { ++cs; next += spc; }
+                v = fmaf(c_rs_s[cs], part[k], v);
+            }
+            c_pw[warp][lane] = v;
+            __syncthreads();
+            if (warp == 0 && r < nrows) {
+                float tot = 0.0f;
+#pragma unroll
+                for (int k = 0; k < V4_RW; ++k) tot += c_pw[k][lane];
+                if (r < p.lr) {
+                    const float x = tot / (float) p.hc;
+                    p.lo[t][r] = x / (1.0f + expf(-x));
+                } else {
+                    p.inj_out[t][r - p.lr] = tot;
+                }
+            }
+            if (p.apply) {
+                const int n4 = p.n >> 2, d4 = n4 * p.hc;
+                const int stride = 9 * V4_RT;
+                for (int i4 = gx * V4_RT + threadIdx.x; i4 < d4; i4 += stride) {
+                    const int c = i4 / n4, off4 = i4 - c * n4;
+                    float4 rv = reinterpret_cast<const float4*>(p.R[t])[i4];
+                    const float4 bv = reinterpret_cast<const float4*>(p.bo[t])[off4];
+                    const float wa = 2.0f / (1.0f + expf(-p.inj_prev[t][c] / (float) p.hc));
+                    rv.x = fmaf(bv.x, wa, rv.x);
+                    rv.y = fmaf(bv.y, wa, rv.y);
+                    rv.z = fmaf(bv.z, wa, rv.z);
+                    rv.w = fmaf(bv.w, wa, rv.w);
+                    reinterpret_cast<float4*>(p.R_out[t])[i4] = rv;
+                }
+            }
+        }
+    }
+    cooperative_groups::this_grid().sync();
+    if ((int) blockIdx.x * V4_UD256 < p.n) {
+    constexpr int LR = 256;
+    constexpr int NCH = LR / 4;
+    constexpr int NL = (NT * NCH + 255) / 256;
+    __shared__ __align__(16) int4 c_xq_lo[NT][16];
+    __shared__ float c_xd_lo[NT][16];
+    __shared__ float c_gs[MAX_HC][NT][V4_UD256];
+    const int d0 = blockIdx.x * V4_UD256, n = p.n, tid = threadIdx.x;
+    const int rr = tid >> 3, q = tid & 7, c = rr >> 3, i = rr & 7;
+    const bool on = c < p.hc && d0 + i < n;
+    uint4 w0 = make_uint4(0u, 0u, 0u, 0u), w1 = w0;
+    uint32_t s_raw = 0u;
+    if (on) {
+        const size_t row = (size_t) c * n + d0 + i;
+        const uint4* q4 = reinterpret_cast<const uint4*>(p.qu + row * LR);
+        w0 = __ldcs(&q4[q]);
+        w1 = __ldcs(&q4[q + 8]);
+        const uint32_t* s2 = reinterpret_cast<const uint32_t*>(p.su + row * p.su_row);
+        s_raw = __ldcs(&s2[q & 3]);
+    }
+#pragma unroll
+    for (int k = 0; k < NL; ++k) {
+        const int idx = tid + k * 256;
+        if (idx < NT * 64) {
+            const int t = idx >> 6, pos = idx & 63, g = pos >> 2, l4 = pos & 3;
+            const float4 lv = reinterpret_cast<const float4*>(p.lo[t])[pos];
+            float amax = fmaxf(fmaxf(fabsf(lv.x), fabsf(lv.y)), fmaxf(fabsf(lv.z), fabsf(lv.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            ((int*) &c_xq_lo[t][g])[l4] = hc8_pack_s8(lv.x, lv.y, lv.z, lv.w, inv);
+            if (l4 == 0) c_xd_lo[t][g] = amax * (1.0f / 127.0f);
+        }
+    }
+    __syncthreads();
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    {
+        const uint32_t sc0_w = __shfl_sync(0xffffffffu, s_raw, q >> 2, 8);
+        const uint32_t sc1_w = __shfl_sync(0xffffffffu, s_raw, 2 + (q >> 2), 8);
+        const int sh = 16 * ((q >> 1) & 1);
+        const float sc0 = f16f((uint16_t) (sc0_w >> sh));
+        const float sc1 = f16f((uint16_t) (sc1_w >> sh));
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int4 lo0 = c_xq_lo[t][q];
+            int a0 = 0;
+            a0 = __dp4a((int) w0.x, lo0.x, a0);
+            a0 = __dp4a((int) w0.y, lo0.y, a0);
+            a0 = __dp4a((int) w0.z, lo0.z, a0);
+            a0 = __dp4a((int) w0.w, lo0.w, a0);
+            acc[t] = fmaf(sc0 * c_xd_lo[t][q], (float) a0, acc[t]);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int4 lo1 = c_xq_lo[t][q + 8];
+            int a1 = 0;
+            a1 = __dp4a((int) w1.x, lo1.x, a1);
+            a1 = __dp4a((int) w1.y, lo1.y, a1);
+            a1 = __dp4a((int) w1.z, lo1.z, a1);
+            a1 = __dp4a((int) w1.w, lo1.w, a1);
+            acc[t] = fmaf(sc1 * c_xd_lo[t][q + 8], (float) a1, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 1);
+        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 2);
+        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 4);
+    }
+    if (q == 0 && on)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) c_gs[c][t][i] = 1.0f / (1.0f + expf(-acc[t]));
+    __syncthreads();
+    const int mt = tid >> 3, mi = tid & 7;
+    if (mt < NT && d0 + mi < n) {
+        const float* src = p.apply ? p.R_out[mt] : p.R[mt];
+        const float* rsp = p.rs[mt];
+        float m = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < MAX_HC; ++cc) {
+            if (cc < p.hc) {
+                const size_t x = (size_t) cc * n + d0 + mi;
+                const float xn = src[x] * p.w_norm[x] * rsp[cc];
+                m = fmaf(xn, c_gs[cc][mt][mi], m);
+            }
+        }
+        p.mixed[mt][d0 + mi] = m / (float) p.hc;
+    }
+    }
+}
+
+bool hc8_coop_on() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_HC8_COOP");
+        return (e != nullptr && e[0] == '0') ? 0 : 1;   // default on; =0 restores the 3-kernel sequence
+    }();
+    return v == 1;
+}
+
+template <int NT>
+static bool hc8_coop_launch(const Hc8Gr& p, cudaStream_t st) {
+    int dev = 0, sms = 0, per = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return false;
+    cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+    cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per, hc8_coop_kernel<NT>, 256, 0);
+    if (per <= 0 || sms * per < 320) return false;
+    Hc8Gr pp = p;
+    void* args[] = {(void*) &pp};
+    const cudaError_t e = cudaLaunchCooperativeKernel((void*) hc8_coop_kernel<NT>, dim3(320), dim3(256), args, 0, st);
+    if (e != cudaSuccess) {
+        basalt::log::error("basalt", "hc8_coop: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
+
 bool hc8_dp4a_mode() {
     static const int v = [] {
         const char* e = std::getenv("BASALT_HC8_DP4A");
@@ -1185,6 +1469,20 @@ template <int NT> void u4_launch(const Hc8Gr& p, bool v2, bool dp4a, cudaStream_
 }
 void read4b(const Hc8Gr& p, cudaStream_t st) {
     const int ns = p.n * p.hc / V4_COLS;
+    if (hc8_coop_on() && ns == 64 && p.hc == 4 && p.n == 2048 && p.lr == 256 && p.T >= 1 && p.T <= 8) {
+        bool ok = false;
+        switch (p.T) {
+            case 1: ok = hc8_coop_launch<1>(p, st); break;
+            case 2: ok = hc8_coop_launch<2>(p, st); break;
+            case 3: ok = hc8_coop_launch<3>(p, st); break;
+            case 4: ok = hc8_coop_launch<4>(p, st); break;
+            case 5: ok = hc8_coop_launch<5>(p, st); break;
+            case 6: ok = hc8_coop_launch<6>(p, st); break;
+            case 7: ok = hc8_coop_launch<7>(p, st); break;
+            default: ok = hc8_coop_launch<8>(p, st); break;
+        }
+        if (ok) return;
+    }
     const bool v2 = hc8_v2_on();
     const bool d256 = v2 && p.lr == 256 && ns == 64;
     const int dmode = d256 ? hc8_dp4a_mode() : 0;
