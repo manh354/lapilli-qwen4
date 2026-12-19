@@ -33,10 +33,11 @@ bool q6k_proxy_top1(const void* proxy, const void* q6k_rows, const void* x_q8_1,
                     const int32_t* map, int* out_id, float* out_prob, void* scratch, void* stream,
                     bool rows_by_map = false);
 
-/// The verify head's 2-bit copy of all n rows of a Q6_K head (n_in 2560, n a multiple of 16), fitted as the draft
-/// copy (head_proxy.cuh) and laid out for int8 tensor-core scoring; q6k_vproxy_bytes(n) bytes.
-size_t q6k_vproxy_bytes(int64_t n);
-void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream);
+/// The verify head's 2-bit copy of all n rows of a Q6_K head (n_in 2560, n a multiple of 16; or n_in 2048, n a multiple
+/// of 32), fitted as the draft copy (head_proxy.cuh) and laid out for approximate scoring; q6k_vproxy_bytes(n, n_in)
+/// bytes.
+size_t q6k_vproxy_bytes(int64_t n, int n_in = 2560);
+void q6k_vproxy_pack(const void* q6k_rows, int64_t n, void* proxy, void* stream, int n_in = 2560);
 
 /// The two-stage verify head for 1..8 columns: y[j * n_out + r] is row r's approximate logit from the copy, except
 /// for the rows within a margin of column j's 64th largest approximate logit, which are rescored exactly (the bits of

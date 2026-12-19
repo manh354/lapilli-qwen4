@@ -35,7 +35,7 @@ bool NativeHead::plan_bytes(const std::vector<std::string>& shards, uint64_t& ou
         out = basalt::kernels::native_mmvq_weight_bytes((int) tensor->type, (int) tensor->shape[0],
                                                         (int) tensor->shape[1]);
         if (tensor->type == 14 && basalt::kernels::q6k_vhead_supported((int) tensor->shape[0], (int) tensor->shape[1], 1))
-            out += basalt::kernels::q6k_vproxy_bytes((int64_t) tensor->shape[1]);
+            out += basalt::kernels::q6k_vproxy_bytes((int64_t) tensor->shape[1], (int) tensor->shape[0]);
         return true;
     } catch (const std::exception& error) {
         err = std::string("native head: ") + error.what();
@@ -103,9 +103,9 @@ bool NativeHead::load(const std::vector<std::string>& shards, int64_t n_in, int6
         }
         // the verify head's 2-bit copy, packed once from the uploaded rows (without it the exact head runs)
         if (type_ == 14 && basalt::kernels::q6k_vhead_supported((int) n_in, (int) n_out, 1)) {
-            const size_t pb = basalt::kernels::q6k_vproxy_bytes(n_out);
+            const size_t pb = basalt::kernels::q6k_vproxy_bytes(n_out, (int) n_in);
             if (cudaMalloc(&vproxy_, pb) == cudaSuccess) {
-                basalt::kernels::q6k_vproxy_pack(weights_, n_out, vproxy_, nullptr);
+                basalt::kernels::q6k_vproxy_pack(weights_, n_out, vproxy_, nullptr, (int) n_in);
                 if (cudaDeviceSynchronize() != cudaSuccess) {
                     cudaFree(vproxy_);
                     vproxy_ = nullptr;

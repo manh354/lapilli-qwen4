@@ -1665,12 +1665,6 @@ template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
-    if (!g_multi_exact) {
-        constexpr int NW = NCOLS <= 4 ? 4 : 2;
-        const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
-        launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out);
-        return;
-    }
     if constexpr (std::is_same_v<F, Q80Traits>) {
         // smem-staged columns pay at T >= 4; at T = 2..3 the direct warp-per-row Q80Traits kernel (weights read once
         // across the columns) is the faster path, so the staged launch is gated to the wider windows.
@@ -1683,6 +1677,18 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
     if constexpr (std::is_same_v<F, IQ4XSTraits>) {
         if (launch_iq4_xs_n2048<NCOLS>(weights, x_q8_1, y, n_in, n_out, s)) return;
+    }
+    {
+        static const bool exact_env = [] {
+            const char* e = std::getenv("BASALT_MMVQ_EXACT");
+            return !(e != nullptr && e[0] == '0');
+        }();
+        if (!(g_multi_exact && exact_env)) {   // llama.cpp layout: NW = NCOLS <= 4 ? 4 : 2, ROWS = 2
+            constexpr int NW = NCOLS <= 4 ? 4 : 2;
+            const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
+            launch_pdl(native_mmvq_multi_kernel<F, NCOLS, NW, 2>, dim3(blocks), dim3(WARP, NW), 0, s, w, x, y, n_in, n_out);
+            return;
+        }
     }
     if (mmvq_warp_on() && n_in % F::DIV == 0 &&
         (std::is_same_v<F, Q5KTraits> || std::is_same_v<F, Q4KTraits> || std::is_same_v<F, Q6KTraits> ||
