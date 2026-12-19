@@ -1150,9 +1150,9 @@ __global__ void __launch_bounds__(256, 4) hc8_up4b_256_dp4a_kernel(Hc8Gr p) {
 bool hc8_dp4a_mode() {
     static const int v = [] {
         const char* e = std::getenv("BASALT_HC8_DP4A");
-        return (e != nullptr && *e) ? std::atoi(e) : 0;
+        return (e != nullptr && *e) ? std::atoi(e) : 1;
     }();
-    return v;   // 0 off; 1 both; 2 down only; 3 up only
+    return v;   // default 1 (both); 0 off (bit-exact); 2 down only; 3 up only
 }
 bool hc8_v2_on() {
     static int v = -1;
