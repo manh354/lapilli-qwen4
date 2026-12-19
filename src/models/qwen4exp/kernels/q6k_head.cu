@@ -793,18 +793,24 @@ __global__ void __launch_bounds__(128) q6k_vscore_dp4a_kernel(const uint4* __res
             for (int h = 0; h < 2; ++h) {
                 const int g = 2 * w4 + h;
                 const float sg = __half2float(__ushort_as_half((unsigned short) (h ? (csj >> 16) : (csj & 0xffffu))));
+                const uint32_t v0 = ww[2 * h], v1 = ww[2 * h + 1];
+                const int m00 = (int) (v0 & 0x03030303u), m01 = (int) ((v0 >> 2) & 0x03030303u);
+                const int m02 = (int) ((v0 >> 4) & 0x03030303u), m03 = (int) ((v0 >> 6) & 0x03030303u);
+                const int m10 = (int) (v1 & 0x03030303u), m11 = (int) ((v1 >> 2) & 0x03030303u);
+                const int m12 = (int) ((v1 >> 4) & 0x03030303u), m13 = (int) ((v1 >> 6) & 0x03030303u);
 #pragma unroll
                 for (int col = 0; col < NC; ++col) {
+                    const int4 xa = *reinterpret_cast<const int4*>(&xi[col][g * 8 + 0]);
+                    const int4 xb = *reinterpret_cast<const int4*>(&xi[col][g * 8 + 4]);
                     int P = 0;
-#pragma unroll
-                    for (int c = 0; c < 2; ++c) {
-                        const uint32_t v = ww[2 * h + c];
-                        const int4 x0 = *reinterpret_cast<const int4*>(&xi[col][g * 8 + c * 4]);
-                        P = DP4A((int) (v & 0x03030303u), x0.x, P);
-                        P = DP4A((int) ((v >> 2) & 0x03030303u), x0.y, P);
-                        P = DP4A((int) ((v >> 4) & 0x03030303u), x0.z, P);
-                        P = DP4A((int) ((v >> 6) & 0x03030303u), x0.w, P);
-                    }
+                    P = DP4A(m00, xa.x, P);
+                    P = DP4A(m01, xa.y, P);
+                    P = DP4A(m02, xa.z, P);
+                    P = DP4A(m03, xa.w, P);
+                    P = DP4A(m10, xb.x, P);
+                    P = DP4A(m11, xb.y, P);
+                    P = DP4A(m12, xb.z, P);
+                    P = DP4A(m13, xb.w, P);
                     acc[col] = fmaf(sg, fmaf(xdd[col][g], (float) P, xsn[col][g]), acc[col]);
                 }
             }
@@ -858,19 +864,17 @@ __global__ void __launch_bounds__(128) q6k_vscore_dp4a_kernel(const uint4* __res
     if (!last) return;
     __threadfence();
     for (int c = warp; c < NC; c += 4) {
-        unsigned v[VHIST / 32], tot[VHIST / 32];
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) v[i] = __ldcg(&vs->hist[c][i * 32 + lane]);
-#pragma unroll
-        for (int i = 0; i < VHIST / 32; ++i) tot[i] = BASALT_REDUCE_ADD(0xffffffffu, v[i]);
         unsigned run = 0, row_v = 0;
         int row = -1;
-#pragma unroll
-        for (int i = VHIST / 32 - 1; i >= 0; --i)
+#pragma unroll 1
+        for (int i = VHIST / 32 - 1; i >= 0; --i) {
+            const unsigned vi = __ldcg(&vs->hist[c][i * 32 + lane]);
+            const unsigned tot = BASALT_REDUCE_ADD(0xffffffffu, vi);
             if (row < 0) {
-                if (run + tot[i] >= (unsigned) VKEEP) { row = i; row_v = v[i]; }
-                else run += tot[i];
+                if (run + tot >= (unsigned) VKEEP) { row = i; row_v = vi; }
+                else run += tot;
             }
+        }
         int bin = -1;
         if (row >= 0) {
             unsigned suf = row_v;
@@ -893,22 +897,29 @@ template <int NC>
 void vscore_dp4a_launch(const void* proxy, const void* x, float* y, int n_out, VScratch* vs, const int* col_from,
                         cudaStream_t s) {
     constexpr int N4 = 32;
-    static int inited[64] = {};
-    static int grid_max[64] = {};
+    static std::atomic<bool> inited[64];
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) dev = 0;
-    if (!inited[dev]) {
-        opt_in_check(cudaFuncSetAttribute(q6k_vscore_dp4a_kernel<NC>, cudaFuncAttributePreferredSharedMemoryCarveout,
-                                          cudaSharedmemCarveoutMaxShared),
-                     "q6k_vhead");
-        int sms = 0, per_sm = 0;
+    if (!inited[dev].load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(opt_in_mutex());
+        if (!inited[dev].load(std::memory_order_relaxed)) {
+            opt_in_check(cudaFuncSetAttribute(q6k_vscore_dp4a_kernel<NC>, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                              cudaSharedmemCarveoutMaxShared),
+                         "q6k_vhead");
+            inited[dev].store(true, std::memory_order_release);
+        }
+    }
+    // one grid for every column count (blocks are the maxima/thresholds' units): up to 8 blocks an SM
+    static std::atomic<int> grid_hint[64];
+    int gh = grid_hint[dev].load(std::memory_order_relaxed);
+    if (gh == 0) {
+        int sms = 0;
         cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q6k_vscore_dp4a_kernel<8>, 128, 0);
-        grid_max[dev] = (sms > 0 ? sms : 1) * (per_sm > 0 ? per_sm : 1);
-        inited[dev] = 1;
+        gh = (sms > 0 ? sms : 1) * 8;
+        grid_hint[dev].store(gh, std::memory_order_relaxed);
     }
     const int tiles = n_out / 32;
-    const int grid = tiles < grid_max[dev] ? tiles : grid_max[dev];
+    const int grid = tiles < gh ? tiles : gh;
     const uint4* wq = (const uint4*) proxy;
     const uint32_t* sc = (const uint32_t*) ((const char*) proxy + (size_t) tiles * N4 * 32 * 16);
     launch_pdl(q6k_vscore_dp4a_kernel<NC>, dim3((unsigned) grid), dim3(128), 0, s, wq, sc, (const Q81Block*) x, y, n_out,
