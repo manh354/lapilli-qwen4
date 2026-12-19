@@ -140,6 +140,74 @@ __global__ void sampler_greedy_kernel(const float* __restrict__ logits, int n_vo
     }
 }
 
+// ---- plain greedy argmax split over the vocabulary: below the cluster hardware (sm_90) the one-block kernel runs
+// one CTA per token and leaves almost all SMs idle.  Here the row is cut into up to 64 chunks over the GPU; each
+// chunk block keeps (value, lowest index) with the same tie rule as sampler_greedy_kernel, and one 32-lane block per
+// token merges them.  Same answer as sampler_greedy_kernel, bit for bit.
+constexpr int kGreedySplitMaxTok = 8;
+constexpr int kGreedySplitMaxBlk = 64;
+__device__ float g_greedy_split_v[kGreedySplitMaxTok][kGreedySplitMaxBlk];
+__device__ int g_greedy_split_i[kGreedySplitMaxTok][kGreedySplitMaxBlk];
+
+__global__ void __launch_bounds__(256) sampler_greedy_split_kernel(const float* __restrict__ logits, int n_vocab, int per) {
+    const int t = blockIdx.y, blk = blockIdx.x;
+    const int lo = (int) ((long long) blk * per);
+    const int hi = min(n_vocab, lo + per);
+    const float* l = logits + (size_t) t * n_vocab;
+    float bv = __int_as_float(0xff800000);
+    int bi = n_vocab;
+    for (int v = lo + threadIdx.x; v < hi; v += 256) {
+        const float s = l[v];
+        if (s > bv) { bv = s; bi = v; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (lane == 0) { sv[warp] = bv; si[warp] = bi; }
+    __syncthreads();
+    if (warp == 0) {
+        float wv = lane < 8 ? sv[lane] : __int_as_float(0xff800000);
+        int wi = lane < 8 ? si[lane] : n_vocab;
+        for (int off = 4; off > 0; off >>= 1) {
+            const float ov = __shfl_down_sync(0xffffffffu, wv, off);
+            const int oi = __shfl_down_sync(0xffffffffu, wi, off);
+            if (ov > wv || (ov == wv && oi < wi)) { wv = ov; wi = oi; }
+        }
+        if (lane == 0) { g_greedy_split_v[t][blk] = wv; g_greedy_split_i[t][blk] = wi; }
+    }
+}
+
+__global__ void __launch_bounds__(32) sampler_greedy_merge_kernel(int nblk, int n_vocab, int* __restrict__ out) {
+    const int t = blockIdx.x, lane = threadIdx.x;
+    float bv = __int_as_float(0xff800000);
+    int bi = n_vocab;
+    for (int i = lane; i < nblk; i += 32) {
+        const float ov = g_greedy_split_v[t][i];
+        const int oi = g_greedy_split_i[t][i];
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        const float ov = __shfl_down_sync(0xffffffffu, bv, off);
+        const int oi = __shfl_down_sync(0xffffffffu, bi, off);
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (lane == 0) out[t] = (bi < n_vocab) ? bi : 0;
+}
+
+static void greedy_split_launch(const float* logits, int n_tokens, int n_vocab, int* out, cudaStream_t cs) {
+    int nblk = (n_vocab + 511) / 512;
+    if (nblk < 1) nblk = 1;
+    if (nblk > kGreedySplitMaxBlk) nblk = kGreedySplitMaxBlk;
+    const int per = (n_vocab + nblk - 1) / nblk;
+    sampler_greedy_split_kernel<<<dim3((unsigned) nblk, (unsigned) n_tokens), 256, 0, cs>>>(logits, n_vocab, per);
+    sampler_greedy_merge_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(nblk, n_vocab, out);
+}
+
 /// /// **THE SAME ARGMAX ON A THREAD-BLOCK CLUSTER, FOR THE CALLS WITHOUT PENALTIES.**  One block per token
 /// /// reading a long row on one SM with one load in flight per thread is latency-bound, for every verify window and
 /// /// every draft step.  Here a cluster of `kAmCtas` CTAs shares the row, each thread keeps four loads in flight, and
@@ -1731,9 +1799,15 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
         // `sampler_greedy_cluster_kernel`.
         // One block per token, 1,024 threads over the vocabulary.  See `sampler_greedy_kernel`.
         const int gthreads = 1024;
-        if (!(shmem == 0 && p.logit_bias == nullptr && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)))
+        const bool plain = shmem == 0 && p.logit_bias == nullptr;
+        if (plain && sample_greedy_cluster(logits, n_tokens, n_vocab, out, stream)) {
+            // done by the cluster kernel
+        } else if (plain && n_tokens <= kGreedySplitMaxTok) {
+            greedy_split_launch(logits, n_tokens, n_vocab, out, cs);
+        } else {
             sampler_greedy_kernel<<<(unsigned) n_tokens, gthreads, shmem, cs>>>(
                 logits, n_vocab, history, history_len, p, p.penalty_last_n, p.penalty_last_n, out);
+        }
     } else {
         // The split top_k over 4,096-logit blocks (61 per row for 248,320 logits).  The one-block kernel when the
         // split cannot run: a wider vocabulary than the merge holds, more than `kSplitMaxRows` rows (the engine
