@@ -700,6 +700,109 @@ __global__ void __launch_bounds__(256, 4) hc8_down4b_256_kernel(Hc8Gr p) {
     }
 }
 
+// ---------------------------------------------------------------- BASALT_HC8_DP4A: int8 activations + __dp4a
+// The down and up kernels above convert every weight byte to FP32 (v4_cvt16) and run 16 scalar FMAs.  Here each
+// 16-column group of the activation (R * w_norm in down, lo in up) is quantized to signed int8 with its own absmax
+// scale (amax / 127) and the signed int8 weight group is dotted with four __dp4a instructions.  ssq, rs, R_out and
+// mixed stay FP32.  Approximate (8-bit activations per 16 values), not bit-exact.
+__device__ __forceinline__ int hc8_pack_s8(float x0, float x1, float x2, float x3, float inv) {
+    const uint32_t b0 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(x0 * inv);
+    const uint32_t b1 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(x1 * inv);
+    const uint32_t b2 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(x2 * inv);
+    const uint32_t b3 = (uint32_t) (uint8_t) (int8_t) __float2int_rn(x3 * inv);
+    return (int) (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24));
+}
+
+template <int NT>
+__global__ void __launch_bounds__(256, 4) hc8_down4b_256_dp4a_kernel(Hc8Gr p) {
+    __shared__ __align__(16) int4 xq[NT][8];
+    __shared__ float xd[NT][8];
+    const int sl = blockIdx.x, k0 = sl * V4_COLS, n = p.n, c = k0 / n, D = n * p.hc, nrows = p.lr + p.ninj;
+    const int r0 = blockIdx.y * V4_D256_ROWS, count = min(V4_D256_ROWS, nrows - r0);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, sub = lane & 7, rq = lane >> 3;
+    const bool stage = warp < NT;
+    float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f), b = v, wn = v;
+    float ij = 0.0f;
+    if (stage) {
+        const int t = warp, j = 4 * lane;
+        v = *reinterpret_cast<const float4*>(p.R[t] + k0 + j);
+        wn = *reinterpret_cast<const float4*>(p.w_norm + k0 + j);
+        if (p.apply) {
+            b = *reinterpret_cast<const float4*>(p.bo[t] + (k0 - c * n) + j);
+            ij = p.inj_prev[t][c];
+        }
+    }
+    uint4 w[2];
+    uint16_t sh[2];
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        w[a] = make_uint4(0u, 0u, 0u, 0u);
+        sh[a] = 0u;
+        const int lb = 4 * (warp + 8 * a);
+        if (lb < count) {
+            const int r = min(r0 + lb + rq, nrows - 1);
+            const bool inj = r >= p.lr;
+            const int8_t* q = inj ? p.qi + (size_t) (r - p.lr) * D : p.qd + (size_t) r * D;
+            const uint16_t* s = inj ? p.si + (size_t) (r - p.lr) * p.si_row : p.sd + (size_t) r * p.sd_row;
+            w[a] = __ldcs(&reinterpret_cast<const uint4*>(q + k0)[sub]);
+            sh[a] = __ldcs((const unsigned short*) &s[k0 / G8 + (sub >> 1)]);
+        }
+    }
+    if (stage) {
+        const int t = warp, j = 4 * lane;
+        if (p.apply) {
+            const float wa = 2.0f / (1.0f + expf(-ij / (float) p.hc));
+            v.x = fmaf(b.x, wa, v.x);
+            v.y = fmaf(b.y, wa, v.y);
+            v.z = fmaf(b.z, wa, v.z);
+            v.w = fmaf(b.w, wa, v.w);
+        }
+        if (blockIdx.y == 0) {
+            float ss = 0.0f;
+            ss = fmaf(v.x, v.x, ss);
+            ss = fmaf(v.y, v.y, ss);
+            ss = fmaf(v.z, v.z, ss);
+            ss = fmaf(v.w, v.w, ss);
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            if (lane == 0) g_v4_ssq[sl * MT + t] = ss;
+        }
+        const float y0 = v.x * wn.x, y1 = v.y * wn.y, y2 = v.z * wn.z, y3 = v.w * wn.w;
+        float amax = fmaxf(fmaxf(fabsf(y0), fabsf(y1)), fmaxf(fabsf(y2), fabsf(y3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+        const int g = lane >> 2;
+        ((int*) &xq[t][g])[lane & 3] = hc8_pack_s8(y0, y1, y2, y3, inv);
+        if ((lane & 3) == 0) xd[t][g] = amax * (1.0f / 127.0f);
+    }
+    __syncthreads();
+#pragma unroll
+    for (int a = 0; a < 2; ++a) {
+        const int lb = 4 * (warp + 8 * a);
+        if (lb >= count) break;
+        const int r = r0 + lb + rq;
+        float vt[NT];
+        const float sfa = f16f(sh[a]);
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int4 xv = xq[t][sub];
+            int acc = 0;
+            acc = __dp4a((int) w[a].x, xv.x, acc);
+            acc = __dp4a((int) w[a].y, xv.y, acc);
+            acc = __dp4a((int) w[a].z, xv.z, acc);
+            acc = __dp4a((int) w[a].w, xv.w, acc);
+            vt[t] = (sfa * xd[t][sub]) * (float) acc;
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+#pragma unroll
+            for (int o = 4; o > 0; o >>= 1) vt[t] += __shfl_xor_sync(0xffffffffu, vt[t], o);
+            if (sub == t && r < r0 + count) g_sk_part[((size_t) sl * MT + t) * SK_ROWS + r] = vt[t];
+        }
+    }
+}
+
 // block (32 rows, token t): warp w sums the slices [w * per, (w + 1) * per) of its row, loaded at once; warps c < hc
 // compute the rs of stream c. The sums of squares are loaded first, and each slice's stream is tracked without a division.
 // APPLY_ROUT: when true (used with hc8_down4b_256_kernel), also writes R_out = R + bo * 2 sigmoid(inj / hc) in-place-safe.
@@ -949,6 +1052,108 @@ __global__ void __launch_bounds__(256, 4) hc8_up4b_256_kernel(Hc8Gr p) {
     }
 }
 
+// BASALT_HC8_DP4A up kernel: lo quantized per 16-value group (int8 + scale), signed-int8 gate weights dotted with
+// __dp4a; sigmoid, gs, mixed and the R_out epilogue unchanged (FP32).
+template <int NT>
+__global__ void __launch_bounds__(256, 4) hc8_up4b_256_dp4a_kernel(Hc8Gr p) {
+    constexpr int LR = 256;
+    constexpr int NCH = LR / 4;
+    constexpr int NL = (NT * NCH + 255) / 256;
+    __shared__ __align__(16) int4 xq_lo[NT][16];
+    __shared__ float xd_lo[NT][16];
+    __shared__ float gs[MAX_HC][NT][V4_UD256];
+    const int d0 = blockIdx.x * V4_UD256, n = p.n, tid = threadIdx.x;
+    const int rr = tid >> 3, q = tid & 7, c = rr >> 3, i = rr & 7;
+    const bool on = c < p.hc && d0 + i < n;
+    uint4 w0 = make_uint4(0u, 0u, 0u, 0u), w1 = w0;
+    uint32_t s_raw = 0u;
+    if (on) {
+        const size_t row = (size_t) c * n + d0 + i;
+        const uint4* q4 = reinterpret_cast<const uint4*>(p.qu + row * LR);
+        w0 = __ldcs(&q4[q]);
+        w1 = __ldcs(&q4[q + 8]);
+        const uint32_t* s2 = reinterpret_cast<const uint32_t*>(p.su + row * p.su_row);
+        s_raw = __ldcs(&s2[q & 3]);
+    }
+#pragma unroll
+    for (int k = 0; k < NL; ++k) {
+        const int idx = tid + k * 256;
+        if (idx < NT * 64) {
+            const int t = idx >> 6, pos = idx & 63, g = pos >> 2, l4 = pos & 3;
+            const float4 lv = reinterpret_cast<const float4*>(p.lo[t])[pos];
+            float amax = fmaxf(fmaxf(fabsf(lv.x), fabsf(lv.y)), fmaxf(fabsf(lv.z), fabsf(lv.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            const float inv = amax > 0.0f ? 127.0f / amax : 0.0f;
+            ((int*) &xq_lo[t][g])[l4] = hc8_pack_s8(lv.x, lv.y, lv.z, lv.w, inv);
+            if (l4 == 0) xd_lo[t][g] = amax * (1.0f / 127.0f);
+        }
+    }
+    __syncthreads();
+    float acc[NT];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) acc[t] = 0.0f;
+    {
+        const uint32_t sc0_w = __shfl_sync(0xffffffffu, s_raw, q >> 2, 8);
+        const uint32_t sc1_w = __shfl_sync(0xffffffffu, s_raw, 2 + (q >> 2), 8);
+        const int sh = 16 * ((q >> 1) & 1);
+        const float sc0 = f16f((uint16_t) (sc0_w >> sh));
+        const float sc1 = f16f((uint16_t) (sc1_w >> sh));
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int4 lo0 = xq_lo[t][q];
+            int a0 = 0;
+            a0 = __dp4a((int) w0.x, lo0.x, a0);
+            a0 = __dp4a((int) w0.y, lo0.y, a0);
+            a0 = __dp4a((int) w0.z, lo0.z, a0);
+            a0 = __dp4a((int) w0.w, lo0.w, a0);
+            acc[t] = fmaf(sc0 * xd_lo[t][q], (float) a0, acc[t]);
+        }
+#pragma unroll
+        for (int t = 0; t < NT; ++t) {
+            const int4 lo1 = xq_lo[t][q + 8];
+            int a1 = 0;
+            a1 = __dp4a((int) w1.x, lo1.x, a1);
+            a1 = __dp4a((int) w1.y, lo1.y, a1);
+            a1 = __dp4a((int) w1.z, lo1.z, a1);
+            a1 = __dp4a((int) w1.w, lo1.w, a1);
+            acc[t] = fmaf(sc1 * xd_lo[t][q + 8], (float) a1, acc[t]);
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 1);
+        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 2);
+        acc[t] += __shfl_xor_sync(0xffffffffu, acc[t], 4);
+    }
+    if (q == 0 && on)
+#pragma unroll
+        for (int t = 0; t < NT; ++t) gs[c][t][i] = 1.0f / (1.0f + expf(-acc[t]));
+    __syncthreads();
+    const int mt = tid >> 3, mi = tid & 7;
+    if (mt < NT && d0 + mi < n) {
+        const float* src = p.apply ? p.R_out[mt] : p.R[mt];
+        const float* rsp = p.rs[mt];
+        float m = 0.0f;
+#pragma unroll
+        for (int cc = 0; cc < MAX_HC; ++cc) {
+            if (cc < p.hc) {
+                const size_t x = (size_t) cc * n + d0 + mi;
+                const float xn = src[x] * p.w_norm[x] * rsp[cc];
+                m = fmaf(xn, gs[cc][mt][mi], m);
+            }
+        }
+        p.mixed[mt][d0 + mi] = m / (float) p.hc;
+    }
+}
+
+bool hc8_dp4a_mode() {
+    static const int v = [] {
+        const char* e = std::getenv("BASALT_HC8_DP4A");
+        return (e != nullptr && *e) ? std::atoi(e) : 0;
+    }();
+    return v;   // 0 off; 1 both; 2 down only; 3 up only
+}
 bool hc8_v2_on() {
     static int v = -1;
     if (v < 0) {
@@ -958,19 +1163,22 @@ bool hc8_v2_on() {
     return v == 1;
 }
 
-template <int NT> void d4_launch(const Hc8Gr& p, int ns, bool v2, cudaStream_t st) {
+template <int NT> void d4_launch(const Hc8Gr& p, int ns, bool v2, bool dp4a, cudaStream_t st) {
     if (v2) {
         const int nrows = p.lr + p.ninj;
         const int rb = (nrows + V4_D256_ROWS - 1) / V4_D256_ROWS;
-        hc8_down4b_256_kernel<NT><<<dim3((unsigned) ns, (unsigned) rb), 256, 0, st>>>(p);
+        if (dp4a) hc8_down4b_256_dp4a_kernel<NT><<<dim3((unsigned) ns, (unsigned) rb), 256, 0, st>>>(p);
+        else hc8_down4b_256_kernel<NT><<<dim3((unsigned) ns, (unsigned) rb), 256, 0, st>>>(p);
     } else {
         hc8_down4b_kernel<NT><<<(unsigned) ns, V4_DT, 0, st>>>(p);
     }
 }
-template <int NT> void u4_launch(const Hc8Gr& p, bool v2, cudaStream_t st) {
+template <int NT> void u4_launch(const Hc8Gr& p, bool v2, bool dp4a, cudaStream_t st) {
     if (p.lr == 256) {
-        if (v2) hc8_up4b_256_kernel<NT><<<(unsigned) ((p.n + V4_UD256 - 1) / V4_UD256), 256, 0, st>>>(p);
-        else hc8_up4b_kernel<NT, 256><<<(unsigned) ((p.n + V4_UD - 1) / V4_UD), V4_UT, 0, st>>>(p);
+        if (v2) {
+            if (dp4a) hc8_up4b_256_dp4a_kernel<NT><<<(unsigned) ((p.n + V4_UD256 - 1) / V4_UD256), 256, 0, st>>>(p);
+            else hc8_up4b_256_kernel<NT><<<(unsigned) ((p.n + V4_UD256 - 1) / V4_UD256), 256, 0, st>>>(p);
+        } else hc8_up4b_kernel<NT, 256><<<(unsigned) ((p.n + V4_UD - 1) / V4_UD), V4_UT, 0, st>>>(p);
     } else {
         hc8_up4b_kernel<NT, 320><<<(unsigned) ((p.n + V4_UD - 1) / V4_UD), V4_UT, 0, st>>>(p);
     }
@@ -979,29 +1187,32 @@ void read4b(const Hc8Gr& p, cudaStream_t st) {
     const int ns = p.n * p.hc / V4_COLS;
     const bool v2 = hc8_v2_on();
     const bool d256 = v2 && p.lr == 256 && ns == 64;
+    const int dmode = d256 ? hc8_dp4a_mode() : 0;
+    const bool dp4a_d = dmode == 1 || dmode == 2;
+    const bool dp4a_u = dmode == 1 || dmode == 3;
     switch (p.T) {
-        case 1: d4_launch<1>(p, ns, d256, st); break;
-        case 2: d4_launch<2>(p, ns, d256, st); break;
-        case 3: d4_launch<3>(p, ns, d256, st); break;
-        case 4: d4_launch<4>(p, ns, d256, st); break;
-        case 5: d4_launch<5>(p, ns, d256, st); break;
-        case 6: d4_launch<6>(p, ns, d256, st); break;
-        case 7: d4_launch<7>(p, ns, d256, st); break;
-        default: d4_launch<8>(p, ns, d256, st); break;
+        case 1: d4_launch<1>(p, ns, d256, dp4a_d, st); break;
+        case 2: d4_launch<2>(p, ns, d256, dp4a_d, st); break;
+        case 3: d4_launch<3>(p, ns, d256, dp4a_d, st); break;
+        case 4: d4_launch<4>(p, ns, d256, dp4a_d, st); break;
+        case 5: d4_launch<5>(p, ns, d256, dp4a_d, st); break;
+        case 6: d4_launch<6>(p, ns, d256, dp4a_d, st); break;
+        case 7: d4_launch<7>(p, ns, d256, dp4a_d, st); break;
+        default: d4_launch<8>(p, ns, d256, dp4a_d, st); break;
     }
     const dim3 gr((unsigned) ((p.lr + p.ninj + 31) / 32), (unsigned) p.T);
     if (d256) hc8_red4b_kernel<8, true><<<gr, V4_RT, 0, st>>>(p, ns);
     else if (ns <= 64) hc8_red4b_kernel<8, false><<<gr, V4_RT, 0, st>>>(p, ns);
     else hc8_red4b_kernel<V4_SPW, false><<<gr, V4_RT, 0, st>>>(p, ns);
     switch (p.T) {
-        case 1: u4_launch<1>(p, v2, st); break;
-        case 2: u4_launch<2>(p, v2, st); break;
-        case 3: u4_launch<3>(p, v2, st); break;
-        case 4: u4_launch<4>(p, v2, st); break;
-        case 5: u4_launch<5>(p, v2, st); break;
-        case 6: u4_launch<6>(p, v2, st); break;
-        case 7: u4_launch<7>(p, v2, st); break;
-        default: u4_launch<8>(p, v2, st); break;
+        case 1: u4_launch<1>(p, v2, dp4a_u, st); break;
+        case 2: u4_launch<2>(p, v2, dp4a_u, st); break;
+        case 3: u4_launch<3>(p, v2, dp4a_u, st); break;
+        case 4: u4_launch<4>(p, v2, dp4a_u, st); break;
+        case 5: u4_launch<5>(p, v2, dp4a_u, st); break;
+        case 6: u4_launch<6>(p, v2, dp4a_u, st); break;
+        case 7: u4_launch<7>(p, v2, dp4a_u, st); break;
+        default: u4_launch<8>(p, v2, dp4a_u, st); break;
     }
 }
 
