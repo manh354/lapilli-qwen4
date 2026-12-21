@@ -1589,6 +1589,34 @@ bool launch_q8_0_staged(const void* weights, const void* x_q8_1, float* y, int n
     }
 }
 
+// iq4_table_lookup's CUDA lookup with the codebook words in registers: the same int8 values
+__device__ __forceinline__ int2 mv_iq4_lookup(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);
+    const uint32_t r0 = __byte_perm(__byte_perm(t0, t1, q4), __byte_perm(t2, t3, q4), sel);
+    const uint32_t r1 = __byte_perm(__byte_perm(t0, t1, q4 >> 16), __byte_perm(t2, t3, q4 >> 16), sel >> 16);
+    return make_int2(__byte_perm(r0, r1, 0x6420), __byte_perm(r0, r1, 0x7531));
+}
+
+// Raw uint2 __ldcs load of one IQ4_XS block's header + 4 qs words at kqs, and its decode to IQ4XSTraits::W
+// (exactly iq4_table_lookup + the scales/dw extraction of IQ4XSTraits::load).
+struct Iq4xsRaw { uint2 hdr, q0, q1; };
+__device__ __forceinline__ Iq4xsRaw load_iq4xs_raw(const IQ4XSBlock* __restrict__ b, int kqs) {
+    const uint2* p = reinterpret_cast<const uint2*>(b);
+    const uint2* qp = reinterpret_cast<const uint2*>(b->qs + 4 * kqs);
+    return Iq4xsRaw{__ldcs(p), __ldcs(qp), __ldcs(qp + 1)};
+}
+__device__ __forceinline__ IQ4XSTraits::W decode_iq4xs_raw(const Iq4xsRaw& raw, int kqs,
+                                                            uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    IQ4XSTraits::W r;
+    r.v[0] = mv_iq4_lookup(raw.q0.x, t0, t1, t2, t3);
+    r.v[1] = mv_iq4_lookup(raw.q0.y, t0, t1, t2, t3);
+    r.v[2] = mv_iq4_lookup(raw.q1.x, t0, t1, t2, t3);
+    r.v[3] = mv_iq4_lookup(raw.q1.y, t0, t1, t2, t3);
+    r.ls = int((raw.hdr.y >> kqs) & 0x0Fu) | int(((raw.hdr.x >> (16 + (kqs >> 1))) & 0x03u) << 4);
+    r.dw = __half2float(__ushort_as_half(static_cast<unsigned short>(raw.hdr.x & 0xFFFFu)));
+    return r;
+}
+
 // ---------------------------------------------------------------- IQ4_XS columns at n_in = 2048 (exact layout)
 // At n_in = 2048 (8 blocks per row < BPI = 16), the generic 4-warp kernel leaves warps 2..3 idle.
 // Here 1 warp owns 1 row, staging all NCOLS * 64 Q8_1 blocks bank-conflict-free in shared memory (18 KB at NCOLS=8),
@@ -1618,11 +1646,14 @@ __global__ void native_iq4_xs_n2048_multi_kernel(const IQ4XSBlock* __restrict__ 
     if (row >= n_out) return;
     const int kqs = 4 * (lane & 7);
     const IQ4XSBlock* wrow = w + std::size_t(row) * 8;
+    const uint32_t* tb = reinterpret_cast<const uint32_t*>(iq4nl_values);
+    const uint32_t t0 = tb[0], t1 = tb[1], t2 = tb[2], t3 = tb[3];
+    const Iq4xsRaw r0 = load_iq4xs_raw(wrow + (lane >> 3), kqs);        // v = 0 rows
+    const Iq4xsRaw r1 = load_iq4xs_raw(wrow + 4 + (lane >> 3), kqs);    // v = 1 rows prefetched
     float total[NCOLS];
 #pragma unroll
     for (int v = 0; v < 2; ++v) {
-        const int kbx = 4 * v + (lane >> 3);
-        const IQ4XSTraits::W wv = IQ4XSTraits::load(wrow + kbx, kqs);
+        const IQ4XSTraits::W wv = decode_iq4xs_raw(v == 0 ? r0 : r1, kqs, t0, t1, t2, t3);
 #pragma unroll
         for (int j = 0; j < NCOLS; ++j) {
             int sumi = 0;
@@ -1817,13 +1848,6 @@ template<int N> __device__ __forceinline__ void mv_wait() {
 // d = A (16 x 32 s8, row) * B (32 x 8 s8, col), C = 0: the exact int32 dots
 __device__ __forceinline__ void mv_mma(int (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
     basalt::volta::mma_16832_s32_s8<false>(d[0], d[1], d[2], d[3], a[0], a[1], a[2], a[3], b0, b1, 0, 0, 0, 0);
-}
-// iq4_table_lookup's CUDA lookup with the codebook words in registers: the same int8 values
-__device__ __forceinline__ int2 mv_iq4_lookup(uint32_t q4, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
-    const uint32_t sel = 0x32103210 | ((q4 & 0x88888888) >> 1);
-    const uint32_t r0 = __byte_perm(__byte_perm(t0, t1, q4), __byte_perm(t2, t3, q4), sel);
-    const uint32_t r1 = __byte_perm(__byte_perm(t0, t1, q4 >> 16), __byte_perm(t2, t3, q4 >> 16), sel >> 16);
-    return make_int2(__byte_perm(r0, r1, 0x6420), __byte_perm(r0, r1, 0x7531));
 }
 // The next block in chain order: kbx + 16 in the same chain, else the next chain's first.
 __device__ __forceinline__ int mv_next(int kbx, int nb) { return kbx + 16 < nb ? kbx + 16 : (kbx & 15) + 1; }
