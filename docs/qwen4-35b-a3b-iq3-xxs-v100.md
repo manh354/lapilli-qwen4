@@ -27,7 +27,7 @@ ninja -C build70 basalt basalt-bench
 ## Serve (V100-SXM2-16GB, 400k context, MTP spec 8, vision on)
 
 ```bash
-BASALT_NO_DFLASH=1 ./bin/basalt serve /home/manh354/models/Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-TANMTP3.basalt \
+BASALT_NO_DFLASH=1 ./bin/basalt serve /path/to/Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-TANMTP3.basalt \
   --alias 'Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS (tanarchy v1.2)' --gpu 0 \
   --kv int8 --max-context 400000 --kv-resident 32768 --prefill 4096 \
   --mmap-experts --resident-experts --vram-reserve-mib 700 --ram-reserve-mib 4096 \
