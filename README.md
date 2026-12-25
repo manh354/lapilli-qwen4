@@ -1,10 +1,42 @@
-# Lapilli-Qwen4: Qwen4-35B-A3B on Tesla V100 (sm_70)
+# Qwen4-35B-A3B on ONE Tesla V100 16GB — Lapilli-Qwen4 (sm_70)
 
-V100 (Volta) fork of Basalt carrying **our Qwen4-35B-A3B optimization work** (branch `qwen4-opt`) and its results on the
-**Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS** pack. The original Lapilli V100 port and its notes are kept at the bottom
-([docs/README-upstream.md](docs/README-upstream.md)).
+**A 35B-parameter MoE model with a 400,000-token context, MTP speculative decoding, image input and ~197 tok/s decode
+on a single 16 GB Tesla V100 (sm_70).**
 
-## Benchmark: Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS (this work)
+This is the V100 (Volta) fork of Basalt carrying **our Qwen4-35B-A3B optimization work** (branch `qwen4-opt`), verified on
+the **Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS** pack. Every number below is one card - **one V100-SXM2-16GB, no second GPU,
+no 32 GB card**. The original Lapilli V100 port and its notes are kept at the bottom ([docs/README-upstream.md](docs/README-upstream.md)).
+
+## Improvement on this branch (one V100 16GB, prompt decode, 500 new tokens, spec 8)
+
+Recorded progression along the branch (prompt_ids decode, tok/s; the full CSV is `volta_prompt_ts_by_commit.csv` in the
+working notes; the last row is our re-run of the final build):
+
+| point | prompt decode tok/s | x anchor |
+| --- | ---: | ---: |
+| `e1851a6` Nov 19 - first V100 port anchor (as recorded) | 105.0 | 1.00x |
+| `bd718e1` Dec 18 - Qwen4exp GSQ-RCO IQ3_XXS support (TANMTP3 state) | 140.7 | 1.34x |
+| `0f01d7e` - IQ3_S/XXS down sub8, Q6_K proxy, draft-vocab | 158.8 | 1.51x |
+| `9a3a930` - `gu1_fast` (1-row/warp Fmt2 gate/up) | 170.4 | 1.62x |
+| `154de29` - native_down16_iq | 173.5 | 1.65x |
+| `24843be` / `157672e` - hc8 int8-activation dp4a default on | 186.9-187.6 | 1.78-1.79x |
+| `82f0635` - q6k_head BP=8 double buffer | 187.8 | 1.79x |
+| `4be0cfd` - q6k_vhead 2048-wide dp4a 2-bit verify head | 194.9 | 1.86x |
+| `2a92e5b` - hc8_coop fusion / q8_1 tail (end of Dec 19 pass) | 197.0-197.6 | 1.88x |
+| `1277466` - our last two commits (`20eea4b` prefill group gather + IQ4_XS loads) | **196.8 avg** (197.2/195.3/197.9) | 1.87x |
+
+- **+88 % decode** over the 105 tok/s anchor and **+40 %** over the first IQ3_XXS-capable state (140.7).
+- **Prefill also moved**: 282-token prompt 594.8 -> **520-556 ms** (-6 to -12 %), 97-token struct 341.7 -> 316-332 ms, by `20eea4b` alone (bit-exact).
+- **Same single card throughout**: V100-SXM2-16GB; at the 400k-context serve config the card has 15,559 MiB used / 586 MiB free.
+
+Honest notes on the table: these are single-point measurements from the recorded per-commit progression; run-to-run spread is
+about +-1-3 t/s at these speeds. The Nov 19 anchor (105.0) predates the IQ3_XXS support (it was the same prompt_ids/spec-8
+run on the then-current Qwen4 pack/config), so the like-for-like same-pack gain is 140.7 -> 197.6 (**+40 %**). Most kernel
+changes were required to keep 500/500 identical output token ids on prompt/struct/conv; the exception is the hc8
+int8-activation dp4a path (default on since `157672e`, `BASALT_HC8_DP4A=0` restores the bit-exact one), and
+`BASALT_ROUTER_FAST=1` is opt-in off by default.
+
+## Benchmark: Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS (this work, one V100 16GB)
 
 Model: `Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-TANMTP3.basalt` (39.41 GB text; 40.32 GB with the BF16 vision projector
 appended). GGUFs from [tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF)
@@ -12,7 +44,7 @@ appended). GGUFs from [tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF](https://h
 [OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF).
 Qwen4-35B-A3B is a 41-layer MoE (256 experts, hidden 2048); all experts resident on one card with `--mmap-experts --resident-experts`.
 
-**Test conditions (be exact):** one V100-SXM2-16GB (sm_70), CUDA 12.9; CLI decode of **500 new tokens** on the repo's three
+**Test conditions (be exact): one Tesla V100-SXM2-16GB card (sm_70)**, CUDA 12.9; CLI decode of **500 new tokens** on the repo's three
 token sets (default sampling settings), with
 `--max-context 8192 --gpu 0 --kv int8 --mmap-experts --resident-experts --vram-reserve-mib 700 --ram-reserve-mib 4096 --spec 8 --prefill 4096`.
 Run-to-run spread is about +-1-3 t/s at these speeds (repeats shown where measured). These are measurements from our runs,
@@ -31,7 +63,7 @@ What moved between those two points (our commits `20eea4b`, `1277466`):
 
 - `20eea4b` `group_gather` for 100% VRAM-resident experts: prefill **-6%** (282-token prompt 594.8 -> 520-556 ms; 97-token struct 341.7 -> 316-332 ms); decode unchanged; outputs 500/500 identical.
 - `1277466` IQ4_XS n2048 warp: raw `uint2 __ldcs` weight loads + v=1 prefetch + register codebook lookup: outputs 500/500 identical; decode gain is within run-to-run noise (kept for being bit-exact and at worst neutral).
-- The decode throughput above the qwen4-sm70 baseline comes from the 30 commits `faa79b0`..`2a92e5b`; every kernel change was gated on **500/500 identical output token ids** on prompt/struct/conv.
+- The decode throughput above the qwen4-sm70 baseline comes from the 30 commits `faa79b0`..`2a92e5b`; see the improvement table above and the notes on exactness.
 
 ### Serving at 400k context (same card)
 
