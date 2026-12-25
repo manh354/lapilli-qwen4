@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on ONE Tesla V100 16GB — Lapilli-Qwen4 (sm_70)
 
-**A 35B-parameter MoE model with a 400,000-token context, MTP speculative decoding, image input and ~197 tok/s decode
+**A 35B-parameter MoE model with a 400,000-token context, MTP speculative decoding, image input and ~179 tok/s decode
 on a single 16 GB Tesla V100 (sm_70).**
 
 This is the V100 (Volta) fork of Basalt carrying **our Qwen4-35B-A3B optimization work** (branch `qwen4-opt`), verified on
@@ -23,18 +23,22 @@ working notes; the last row is our re-run of the final build):
 | `82f0635` - q6k_head BP=8 double buffer | 187.8 | 1.79x |
 | `4be0cfd` - q6k_vhead 2048-wide dp4a 2-bit verify head | 194.9 | 1.86x |
 | `2a92e5b` - hc8_coop fusion / q8_1 tail (end of Dec 19 pass) | 197.0-197.6 | 1.88x |
-| `1277466` - our last two commits (`20eea4b` prefill group gather + IQ4_XS loads) | **196.8 avg** (197.2/195.3/197.9) | 1.87x |
+| `1277466` - (`20eea4b` prefill group gather + `1277466` IQ4_XS loads) | **196.8 avg** (197.2/195.3/197.9) | 1.87x |
+| `ac3d60c` - bit-exact default restored (hc8 dp4a/coop now opt-in off) | **179.1-179.2** (179.21 / 179.08) | 1.71x |
 
-- **+88 % decode** over the 105 tok/s anchor and **+40 %** over the first IQ3_XXS-capable state (140.7).
+- **+71 % decode** in the bit-exact default over the 105 tok/s anchor, **+27 %** over the first IQ3_XXS-capable state (140.7 -> 179.2).
+- The rows above `ac3d60c` include the approximate hc8 int8-activation dp4a path (default then); see the exactness notes below.
 - **Prefill also moved**: 282-token prompt 594.8 -> **520-556 ms** (-6 to -12 %), 97-token struct 341.7 -> 316-332 ms, by `20eea4b` alone (bit-exact).
 - **Same single card throughout**: V100-SXM2-16GB; at the 400k-context serve config the card has 15,559 MiB used / 586 MiB free.
 
 Honest notes on the table: these are single-point measurements from the recorded per-commit progression; run-to-run spread is
-about +-1-3 t/s at these speeds. The Nov 19 anchor (105.0) predates the IQ3_XXS support (it was the same prompt_ids/spec-8
-run on the then-current Qwen4 pack/config), so the like-for-like same-pack gain is 140.7 -> 197.6 (**+40 %**). Most kernel
-changes were required to keep 500/500 identical output token ids on prompt/struct/conv; the exception is the hc8
-int8-activation dp4a path (default on since `157672e`, `BASALT_HC8_DP4A=0` restores the bit-exact one), and
-`BASALT_ROUTER_FAST=1` is opt-in off by default.
+about +-1-3 t/s at these speeds. The Nov 19 anchor (105.0) predates the IQ3_XXS support (same prompt_ids/spec-8 run on the
+then-current Qwen4 pack/config), so the like-for-like same-pack gain is 140.7 -> 179.2 (**+27 %**). The rows up to `1277466`
+include the approximate hc8 int8-activation dp4a path (default then); since `ac3d60c` that path - and hc8_coop, which uses
+the same dp4a math - is **opt-in, default off**: the default hc8 path is the bit-exact fp32 kernels (outputs match the
+pre-dp4a bit-exact baseline, 500/500 identical, 41 old logs match) at 179.2 t/s. `BASALT_HC8_DP4A=1` / `BASALT_HC8_COOP=1`
+re-enable the approximate path for about +10 % (197-199 t/s). All default kernels are now bit-exact; `BASALT_ROUTER_FAST=1`
+is opt-in off by default.
 
 ## Benchmark: Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS (this work, one V100 16GB)
 
@@ -52,17 +56,18 @@ not vendor claims; other configs (spec 0, other packs/GPUs) are not claimed here
 
 | decode, spec 8, kv int8, 500 new tokens | tok/s | ms for 500 tokens | prefill |
 | --- | ---: | ---: | ---: |
-| **prompt** (`prompt_ids.txt`, 282-token prompt) | **197.2 / 195.3 / 197.9 (avg 196.8)** | 2535 / 2560 / 2527 | 282 tok in 520-556 ms |
-| **struct** (`struct.ids`, 97-token prompt) | **370.0 / 370.9** | 1351 / 1348 | 97 tok in 316-332 ms |
-| **conv** (`conv.ids`, 37-token prompt) | **214.1** | 2336 | 37 tok in ~263-273 ms |
+| **prompt** (`prompt_ids.txt`, 282-token prompt) | **179.21 / 179.08 (avg 179.1)** | 2790 / 2792 | 282 tok in 555 ms |
+| **struct** (`struct.ids`, 97-token prompt) | **343.3** | 1456.6 | 97 tok in 314.8 ms |
+| **conv** (`conv.ids`, 37-token prompt) | **200.0** | 2500.0 | 37 tok in 268.6 ms |
 
-Reference point in the same session - the build just before our last two commits (`2a92e5b`):
-prompt 197.6 / struct 368.7 / conv 213.4 t/s; prefill 282 tokens in 594.8 ms, 97 tokens in 341.7 ms.
+Reference point in the same session - the build just before our last three commits (`2a92e5b`, which still had the
+approximate dp4a/hc8_coop default): prompt 197.6 / struct 368.7 / conv 213.4 t/s; prefill 282 tokens in 594.8 ms, 97 tokens in 341.7 ms.
 
-What moved between those two points (our commits `20eea4b`, `1277466`):
+What our last three commits changed (`20eea4b`, `1277466`, `ac3d60c`):
 
 - `20eea4b` `group_gather` for 100% VRAM-resident experts: prefill **-6%** (282-token prompt 594.8 -> 520-556 ms; 97-token struct 341.7 -> 316-332 ms); decode unchanged; outputs 500/500 identical.
 - `1277466` IQ4_XS n2048 warp: raw `uint2 __ldcs` weight loads + v=1 prefetch + register codebook lookup: outputs 500/500 identical; decode gain is within run-to-run noise (kept for being bit-exact and at worst neutral).
+- `ac3d60c` default hc8 path is the bit-exact fp32 kernels again (the hc8 int8-activation dp4a path and hc8_coop are now opt-in, default off): decode 197.6 -> 179.2 t/s (the dp4a path was ~+10 %); outputs back to the bit-exact baseline (500/500 identical, 41 old pre-dp4a logs match).
 - The decode throughput above the qwen4-sm70 baseline comes from the 30 commits `faa79b0`..`2a92e5b`; see the improvement table above and the notes on exactness.
 
 ### Serving at 400k context (same card)
@@ -77,12 +82,12 @@ What moved between those two points (our commits `20eea4b`, `1277466`):
 
 ## What `qwen4-opt` adds (32 code commits after `qwen4-sm70`, `bcc4424`, plus docs)
 
-- **GDN / QSA MoE decode**: `native_gu1_kernel` + fused swiglu->q8_1 (`24ce4d9`), `native_down16_iq_kernel` (`154de29`), `gu1_fast` (`9a3a930`), `gu1s` (`cbec21c`), hc8 `down4b_256`/`up4b_256` INT8 dp4a path (`24843be`, default on `157672e`), `hc8_coop_kernel` cooperative-grid fusion (`6971590`), idle-CTA `p.apply` (`06ff1e8`), q8_1 tail fused into hc8_coop (`2a92e5b`).
+- **GDN / QSA MoE decode**: `native_gu1_kernel` + fused swiglu->q8_1 (`24ce4d9`), `native_down16_iq_kernel` (`154de29`), `gu1_fast` (`9a3a930`), `gu1s` (`cbec21c`), hc8 `down4b_256`/`up4b_256` INT8 dp4a path (`24843be`, default on `157672e`, default off again `ac3d60c` - opt-in), `hc8_coop_kernel` cooperative-grid fusion (`6971590`, opt-in since `ac3d60c`), idle-CTA `p.apply` (`06ff1e8`), q8_1 tail fused into hc8_coop (`2a92e5b`).
 - **MMVQ**: `native_mmvq_warp_kernel` 1-warp/row (`660fdeb`), `native_mmvq_warp2_kernel` double-buffered Q5_K/Q4_K (`b4ce399`), Q5K/Q4K traits hoist (`8a34953`), `__ldcs` weight loads (`e84a472`), IQ4_XS n2048 raw loads + prefetch (`1277466`).
 - **Verify head / sampler**: q6k `q6k_head` BP=8 double-buffer (`82f0635`), 2048-wide dp4a 2-bit `q6k_vhead` verify head (`4be0cfd`), `q6k_vscore_dp4a` polish (`9e17b8e`), split greedy argmax (`faa79b0`).
 - **Router**: cooperative exact router (`cc056d0`); opt-in `BASALT_ROUTER_FAST=1` (`d602870`, off by default, ~1 ULP).
 - **Prefill copy**: group gather for resident experts (`20eea4b`).
-- Env toggles: `BASALT_HC8_DP4A=0`, `BASALT_GU1_SW=0`, `BASALT_MMVQ_W2=0`, `BASALT_ROUTER_FAST=1`.
+- Env toggles: `BASALT_HC8_DP4A=1` / `BASALT_HC8_COOP=1` (opt-in approximate dp4a path, ~+10 %), `BASALT_GU1_SW=0`, `BASALT_MMVQ_W2=0`, `BASALT_ROUTER_FAST=1`.
 - Per-step numbers are in the commit messages; details and the pack/vision recipe: [docs/qwen4-35b-a3b-iq3-xxs-v100.md](docs/qwen4-35b-a3b-iq3-xxs-v100.md).
 
 ## Build (V100, sm_70)
