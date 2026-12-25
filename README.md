@@ -23,6 +23,24 @@ The `qwen4-sm70` branch runs **Qwen4-35B-A3B** (MoE, 41 blocks, 256 experts, hid
 - Build and patch notes: [docs/qwen4-v100-sm70.md](docs/qwen4-v100-sm70.md).
 - The same build runs on the 32 GB V100; only the launch flags differ (the expert cache grows).
 
+## Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS on V100 (branch `qwen4-opt`)
+
+The `qwen4-opt` branch is the `qwen4-sm70` line plus 32 further V100 (sm_70) speed commits, verified on the
+**Qwen4-35B-A3B Uncensored GSQ-RCO IQ3_XXS** pack (`Qwen4-35B-A3B-Uncensored-GSQ-RCO-IQ3_XXS-TANMTP3.basalt`, 39.41 GB,
+MTP drafter in the pack; GGUFs from [tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF](https://huggingface.co/tanarchy/Qwen4-35B-A3B-Uncensored-GSQ-RCO-GGUF)),
+the GSQ-RCO IQ3_XXS weights and the BF16 vision projector from [OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored-GGUF).
+Measured on a V100-SXM2-16GB with `--kv int8 --max-context 400000 --kv-resident 32768 --spec 8 --mmap-experts --resident-experts --vram-reserve-mib 700 --ram-reserve-mib 4096 --prefill 4096`:
+
+| V100-SXM2-16GB, 500 new tokens | tok/s |
+| --- | ---: |
+| prompt / struct / conv decode (spec 8) | **197.6 / 368.7 / 213.4** |
+| prefill, 282 tokens | 528-556 ms |
+| long-context decode (~112k prompt) | 178-228 |
+
+- Fits the 16 GB card at 400000-token context: 15559 MiB VRAM used (586 MiB free), 1.0 GiB int8 KV pool, 12 GB host RAM.
+- Image input: append the BF16 `mmproj` as a `vision/mmproj` section (pack 40.32 GB, `tools/model_file.py append_section` + `meta.vision`) and serve with `--vision dynamic`: images on, a red square answers "Red", a blue one "blue", first token 0.4 s. Video needs FFmpeg.
+- Details, exact serve command and the commit list: [docs/qwen4-35b-a3b-iq3-xxs-v100.md](docs/qwen4-35b-a3b-iq3-xxs-v100.md).
+
 
 <p align="center"><img src="docs/img/lapilli-chat.png" alt="The Lapilli chat page: a question, the collapsed reasoning and the formatted answer" width="820"></p>
 <p align="center"><img src="docs/img/lapilli-monitor.png" alt="The live monitor while an answer is written: speed, the two V100s, CPU, RAM and disk" width="600">&nbsp;&nbsp;<img src="docs/img/lapilli-phone.png" alt="The chat page on a phone" width="178"></p>
