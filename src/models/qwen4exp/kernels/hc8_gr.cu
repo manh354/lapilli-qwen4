@@ -1451,7 +1451,7 @@ __global__ void __launch_bounds__(256, 4) hc8_coop_kernel(Hc8Gr p) {
 bool hc8_coop_on() {
     static const int v = [] {
         const char* e = std::getenv("BASALT_HC8_COOP");
-        return (e != nullptr && e[0] == '0') ? 0 : 1;   // default on; =0 restores the 3-kernel sequence
+        return (e != nullptr && e[0] == '1') ? 1 : 0;   // default off (bit-exact 3-kernel sequence); =1 enables coop dp4a
     }();
     return v == 1;
 }
@@ -1476,9 +1476,9 @@ static bool hc8_coop_launch(const Hc8Gr& p, cudaStream_t st) {
 bool hc8_dp4a_mode() {
     static const int v = [] {
         const char* e = std::getenv("BASALT_HC8_DP4A");
-        return (e != nullptr && *e) ? std::atoi(e) : 1;
+        return (e != nullptr && *e) ? std::atoi(e) : 0;
     }();
-    return v;   // default 1 (both); 0 off (bit-exact); 2 down only; 3 up only
+    return v;   // default 0 off (bit-exact); 1 both (approx); 2 down only; 3 up only
 }
 bool hc8_v2_on() {
     static int v = -1;
